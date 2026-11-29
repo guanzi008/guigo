@@ -13,6 +13,7 @@ import "C"
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +35,7 @@ func guigo3Script(origin, token string) string {
 	return `(() => {
 	if (window !== window.top || location.origin !== ` + bridgeScriptQuoted(origin) + `) return;
 	const bridgeToken = ` + bridgeScriptQuoted(token) + `;
+	const nativeFetch = window.fetch.bind(window);
 	const dropEnabled = false;
 	const reportError = error => console.error(error);
 	const events = new EventSource("/__guigo/events?token=" + encodeURIComponent(bridgeToken));
@@ -43,6 +45,7 @@ func guigo3Script(origin, token string) string {
 	events.onmessage = event => receive(JSON.parse(event.data));
 	const requests = new Map();
 	const transport = {
+		fetch: nativeFetch,
 		addEventListener: (name, listener) => { if (name === "message") onMessage = listener; },
 		postMessage(message) {
 			if (message.type === "cancel") requests.get(message.id)?.abort();
@@ -50,7 +53,7 @@ func guigo3Script(origin, token string) string {
 			if (controller) requests.set(message.id, controller);
 			connected.then(async () => {
 				if (controller?.signal.aborted) return;
-				const response = await fetch("/__guigo/message", {
+				const response = await nativeFetch("/__guigo/message", {
 					method: "POST",
 					headers: {"Content-Type": "application/json", "X-Guigo-Token": bridgeToken},
 					signal: controller?.signal,
@@ -246,7 +249,7 @@ func (n *nativeWindow) handler() http.Handler {
 }
 
 func (n *nativeWindow) serveEvents(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet || r.URL.Query().Get("token") != n.token {
+	if r.Method != http.MethodGet || subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(n.token)) != 1 {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -319,7 +322,7 @@ func (n *nativeWindow) serveMessage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *nativeWindow) authorizedCall(w http.ResponseWriter, r *http.Request) bool {
-	if r.Method != http.MethodPost || r.Header.Get("X-Guigo-Token") != n.token {
+	if r.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Guigo-Token")), []byte(n.token)) != 1 {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return false
 	}
