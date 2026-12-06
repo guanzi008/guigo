@@ -80,7 +80,8 @@ func supportsWindowMaterial(material WindowMaterial) bool {
 }
 
 type nativeWindow struct {
-	options        Options
+	options        WindowOptions
+	ready          chan struct{}
 	origin         string
 	token          string
 	pageCtx        context.Context
@@ -96,18 +97,152 @@ type nativeWindow struct {
 	peers          map[chan string]struct{}
 }
 
-func run(parent context.Context, options Options) error {
+var guigo3AppRunning atomic.Bool
+
+type nativeApp struct {
+	options  AppOptions
+	ctx      context.Context
+	cancel   context.CancelFunc
+	requests chan guigo3WindowRequest
+	window   atomic.Pointer[nativeWindow]
+	started  atomic.Bool
+}
+
+type guigo3WindowRequest struct {
+	window *nativeWindow
+	done   chan error
+}
+
+func runApp(parent context.Context, options AppOptions) error {
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	if !guigo3AppRunning.CompareAndSwap(false, true) {
+		return ErrAlreadyRunning
+	}
+	defer guigo3AppRunning.Store(false)
+	ctx, cancel := context.WithCancel(parent)
+	app := &nativeApp{options: options, ctx: ctx, cancel: cancel, requests: make(chan guigo3WindowRequest)}
+	defer func() {
+		cancel()
+		if options.OnClose != nil {
+			options.OnClose()
+		}
+	}()
+	if options.OnReady != nil {
+		go options.OnReady(&App{native: app})
+	}
+	select {
+	case request := <-app.requests:
+		app.window.Store(request.window)
+		request.done <- request.window.run(ctx)
+		app.window.Store(nil)
+	case <-ctx.Done():
+	}
+	return parent.Err()
+}
+
+func (app *nativeApp) quit() error {
+	if app.ctx.Err() != nil {
+		return ErrClosed
+	}
+	app.cancel()
+	return nil
+}
+
+func (app *nativeApp) listWindows() []*Window {
+	window := app.window.Load()
+	if window != nil && !window.closed.Load() {
+		select {
+		case <-window.ready:
+			return []*Window{{native: window}}
+		default:
+		}
+	}
+	return nil
+}
+
+func (app *nativeApp) newWindow(ctx context.Context, options WindowOptions) (*Window, error) {
+	if app.ctx.Err() != nil {
+		return nil, ErrClosed
+	}
+	if !app.started.CompareAndSwap(false, true) {
+		return nil, ErrUnsupportedPlatform
+	}
+	if len(options.Icon) == 0 && options.IconPath == "" {
+		options.Icon, options.IconPath = app.options.Icon, app.options.IconPath
+	}
+	if options.OnError == nil {
+		options.OnError = app.options.OnError
+	}
+	window := &nativeWindow{options: options, ready: make(chan struct{})}
+	done := make(chan error, 1)
+	select {
+	case app.requests <- guigo3WindowRequest{window: window, done: done}:
+	case <-ctx.Done():
+		app.started.Store(false)
+		return nil, ctx.Err()
+	case <-app.ctx.Done():
+		return nil, ErrClosed
+	}
+	select {
+	case <-window.ready:
+		return &Window{native: window}, nil
+	case err := <-done:
+		if err == nil {
+			err = ErrClosed
+		}
+		return nil, err
+	case <-ctx.Done():
+		app.cancel()
+		return nil, ctx.Err()
+	}
+}
+
+func (app *nativeApp) newTray(context.Context, TrayOptions) (*Tray, error) {
+	return nil, ErrUnsupportedPlatform
+}
+
+func (app *nativeApp) dialogs(ctx context.Context, owner *nativeWindow, options DialogOptions, mode int) ([]string, error) {
+	if owner == nil {
+		owner = app.window.Load()
+	}
+	if owner == nil {
+		return nil, ErrUnsupportedPlatform
+	}
+	select {
+	case <-owner.ready:
+		return owner.dialogs(ctx, options, mode)
+	default:
+		return nil, ErrClosed
+	}
+}
+
+func (app *nativeApp) dialog(ctx context.Context, owner *nativeWindow, options DialogOptions, mode int) (string, error) {
+	paths, err := app.dialogs(ctx, owner, options, mode)
+	if err != nil {
+		return "", err
+	}
+	if len(paths) == 0 {
+		return "", ErrCanceled
+	}
+	return paths[0], nil
+}
+
+func (app *nativeApp) showPrinterProperties(context.Context, *nativeWindow, string) error {
+	return ErrPrintUnsupported
+}
+
+func (n *nativeWindow) run(parent context.Context) error {
 	if parent.Err() != nil {
 		return parent.Err()
 	}
+	options := n.options
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	n := &nativeWindow{
-		options: options,
-		token:   rand.Text(),
-		pageCtx: ctx,
-		peers:   make(map[chan string]struct{}),
-	}
+	n.token = rand.Text()
+	n.pageCtx = ctx
+	n.peers = make(map[chan string]struct{})
 	n.resetPage()
 	if options.TitleBar == TitleBarContent {
 		n.info = TitleBarInfo{Height: 36, Right: 108, Colors: options.TitleBarColors, Material: WindowSolid}
@@ -137,7 +272,7 @@ func run(parent context.Context, options Options) error {
 	colors := cString(titlebarCSS(options.TitleBarColors))
 	defer C.free(unsafe.Pointer(colors))
 	var icon *C.uchar
-	iconData, err := iconData(options)
+	iconData, err := iconData(options.Icon, options.IconPath)
 	if err != nil {
 		return err
 	}
@@ -146,20 +281,30 @@ func run(parent context.Context, options Options) error {
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	stop := context.AfterFunc(parent, func() { C.guigo3Close() })
+	finished := make(chan struct{})
+	defer close(finished)
+	stop := context.AfterFunc(parent, func() {
+		select {
+		case <-n.ready:
+			if !n.closed.Load() {
+				C.guigo3Close()
+			}
+		case <-finished:
+		}
+	})
 	defer stop()
 	code := C.guigo3Run(url, script, title, C.int(options.Width), C.int(options.Height),
 		C.int(options.MinWidth), C.int(options.MinHeight),
-		cBool(options.TitleBar == TitleBarContent), cBool(options.Maximized),
+		cBool(options.TitleBar == TitleBarContent), cBool(options.Maximized), cBool(options.Hidden),
 		colors, icon, C.int(len(iconData)))
 	runtime.KeepAlive(iconData)
 	n.closed.Store(true)
 	cancel()
-	if options.OnClose != nil {
-		options.OnClose()
-	}
 	if code != 0 {
 		return fmt.Errorf("%w: GTK 3 / WebKit2GTK (%d)", ErrRuntimeUnavailable, int(code))
+	}
+	if options.OnClose != nil {
+		options.OnClose()
 	}
 	return parent.Err()
 }
@@ -603,10 +748,10 @@ func (n *nativeWindow) printCapabilities(ctx context.Context) (PrintCapabilities
 func (n *nativeWindow) showPrintDialog(context.Context, PrintDialogKind) error {
 	return ErrPrintUnsupported
 }
-func (n *nativeWindow) listPrinters(context.Context) ([]PrinterInfo, error) {
+func listPrinters(context.Context) ([]PrinterInfo, error) {
 	return nil, ErrPrintUnsupported
 }
-func (n *nativeWindow) queryPrinter(context.Context, PrintOptions) (PrinterProfile, error) {
+func queryPrinter(context.Context, PrintOptions) (PrinterProfile, error) {
 	return PrinterProfile{}, ErrPrintUnsupported
 }
 func (n *nativeWindow) showPrinterProperties(context.Context, string) error {
@@ -614,10 +759,6 @@ func (n *nativeWindow) showPrinterProperties(context.Context, string) error {
 }
 func (n *nativeWindow) print(context.Context, PrintOptions) (PrintResult, error) {
 	return PrintResult{}, ErrPrintUnsupported
-}
-
-func (n *nativeWindow) newTray(context.Context, TrayOptions) (*Tray, error) {
-	return nil, ErrUnsupportedPlatform
 }
 
 func openURL(raw string) error {
@@ -672,8 +813,8 @@ func guigo3CanClose() C.int {
 //export guigo3Ready
 func guigo3Ready() {
 	n := guigo3Active.Load()
-	if n != nil && n.options.OnReady != nil {
-		n.options.OnReady(&Window{native: n})
+	if n != nil {
+		close(n.ready)
 	}
 }
 

@@ -458,7 +458,7 @@ void guigo3SetDrag(double x, double y, double width, double height) {
 
 int guigo3Run(const char *url, const char *script, const char *title,
              int width, int height, int min_width, int min_height,
-             int content_titlebar, int maximized, const char *colors,
+             int content_titlebar, int maximized, int hidden, const char *colors,
              const unsigned char *icon, int icon_length) {
     void *webkit = dlopen("libwebkit2gtk-4.0.so.37", RTLD_NOW | RTLD_LOCAL);
     if (!webkit) return 1;
@@ -523,6 +523,7 @@ int guigo3Run(const char *url, const char *script, const char *title,
     g_signal_connect(guigo_window, "window-state-event", G_CALLBACK(guigo_window_state), NULL);
     guigo3Ready();
     gtk_widget_show_all(guigo_window);
+    if (hidden) gtk_widget_hide(guigo_window);
     if (guigo_drag) gtk_widget_hide(guigo_drag);
     if (maximized) gtk_window_maximize(GTK_WINDOW(guigo_window));
     guigo_notify(guigo_window, NULL);

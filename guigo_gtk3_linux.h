@@ -3,7 +3,7 @@
 
 int guigo3Run(const char *url, const char *script, const char *title,
              int width, int height, int min_width, int min_height,
-             int content_titlebar, int maximized, const char *colors,
+             int content_titlebar, int maximized, int hidden, const char *colors,
              const unsigned char *icon, int icon_length);
 void guigo3Close(void);
 void guigo3Activate(void);
