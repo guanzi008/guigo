@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !android && (amd64 || arm64) && !guigo_gtk3
+//go:build !android && (((amd64 || arm64) && (!guigo_gtk3 || cgo)) || (loong64 && cgo))
 
 package guigo
 
@@ -21,12 +21,9 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"reflect"
 	"strconv"
 	"sync"
 	"unsafe"
-
-	"github.com/ebitengine/purego"
 )
 
 // 按需加载的CUPS查询接口及初始化状态
@@ -66,31 +63,6 @@ type cupsAPI struct {
 	MediaIndex    func(uintptr, *cupsDestination, uintptr, int32, uint32, *cupsMedia) int32        `symbol:"cupsGetDestMediaByIndex"`
 	MediaDefault  func(uintptr, *cupsDestination, uintptr, uint32, *cupsMedia) int32               `symbol:"cupsGetDestMediaDefault"`
 	MediaSize     func(uintptr, *cupsDestination, uintptr, int32, int32, uint32, *cupsMedia) int32 `symbol:"cupsGetDestMediaBySize"`
-}
-
-// loadCUPS 将可选设备查询与WebKitGTK基本打印能力分开，缺少CUPS时返回明确错误
-// 返回: error 设备查询库加载错误
-func loadCUPS() error {
-	cupsOnce.Do(func() {
-		handle, err := purego.Dlopen("libcups.so.2", purego.RTLD_NOW|purego.RTLD_LOCAL)
-		if err != nil {
-			cupsError = fmt.Errorf("%w: %w", ErrPrintUnsupported, err)
-			return
-		}
-		var api cupsAPI
-		value := reflect.ValueOf(&api).Elem()
-		for i := 0; i < value.NumField(); i++ {
-			address, err := purego.Dlsym(handle, value.Type().Field(i).Tag.Get("symbol"))
-			if err != nil {
-				cupsError = fmt.Errorf("%w: %w", ErrPrintUnsupported, err)
-				purego.Dlclose(handle)
-				return
-			}
-			purego.RegisterFunc(value.Field(i).Addr().Interface(), address)
-		}
-		cups = api
-	})
-	return cupsError
 }
 
 // queryCUPSPrinter 将独立CUPS能力快照转换为跨平台设备数据
@@ -335,21 +307,4 @@ func queryPrinter(ctx context.Context, o PrintOptions) (PrinterProfile, error) {
 	case <-ctx.Done():
 		return PrinterProfile{}, ctx.Err()
 	}
-}
-
-// showPrinterProperties 保留不支持平台属性窗口的明确能力边界
-// 入参: ctx 调用上下文, owner 所属窗口, name 系统队列名称
-// 返回: error 关闭或平台不支持错误
-func (a *nativeApp) showPrinterProperties(ctx context.Context, owner *nativeWindow, name string) error {
-	if a.isClosed() || owner != nil && owner.isClosed() {
-		return ErrClosed
-	}
-	return ErrPrintUnsupported
-}
-
-// showPrinterProperties 保留不支持平台属性窗口的明确能力边界
-// 入参: ctx 调用上下文, name 系统队列名称
-// 返回: error 关闭或平台不支持错误
-func (n *nativeWindow) showPrinterProperties(ctx context.Context, name string) error {
-	return n.app.showPrinterProperties(ctx, n, name)
 }

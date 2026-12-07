@@ -16,4 +16,7 @@ void guigo3SetTitle(const char *title);
 void guigo3SetTitleBarColors(const char *colors);
 void guigo3SetSize(int width, int height);
 void guigo3SetDrag(double x, double y, double width, double height);
+int guigo3Print(unsigned long long id, int dialog, const char *settings, const char *values,
+                double width, double height, int landscape, int has_margins,
+                double top, double right, double bottom, double left);
 #endif

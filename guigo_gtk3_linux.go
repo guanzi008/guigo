@@ -93,6 +93,7 @@ type nativeWindow struct {
 	dialogMu       sync.Mutex
 	dialogsPending map[uint64]chan guigo3DialogResult
 	nextDialog     uint64
+	printBusy      atomic.Bool
 	peersMu        sync.Mutex
 	peers          map[chan string]struct{}
 }
@@ -742,23 +743,8 @@ func guigo3DialogFinished(id C.ulonglong, status C.int, paths **C.char, count C.
 	}
 }
 
-func (n *nativeWindow) printCapabilities(ctx context.Context) (PrintCapabilities, error) {
-	return PrintCapabilities{}, ctx.Err()
-}
-func (n *nativeWindow) showPrintDialog(context.Context, PrintDialogKind) error {
-	return ErrPrintUnsupported
-}
-func listPrinters(context.Context) ([]PrinterInfo, error) {
-	return nil, ErrPrintUnsupported
-}
-func queryPrinter(context.Context, PrintOptions) (PrinterProfile, error) {
-	return PrinterProfile{}, ErrPrintUnsupported
-}
 func (n *nativeWindow) showPrinterProperties(context.Context, string) error {
 	return ErrPrintUnsupported
-}
-func (n *nativeWindow) print(context.Context, PrintOptions) (PrintResult, error) {
-	return PrintResult{}, ErrPrintUnsupported
 }
 
 func openURL(raw string) error {

@@ -16,5 +16,18 @@
 
 package guigo
 
+import "unsafe"
+
 // 旧版龙芯工具链无法链接 purego 的回调汇编，GTK 3 直接读取主题设置。
 func linuxPortalDark() (bool, bool) { return false, false }
+
+func nativeString(pointer *byte) string {
+	if pointer == nil {
+		return ""
+	}
+	var length uintptr
+	for *(*byte)(unsafe.Add(unsafe.Pointer(pointer), length)) != 0 {
+		length++
+	}
+	return string(unsafe.Slice(pointer, length))
+}

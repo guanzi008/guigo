@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 extern int guigo3CanClose(void);
 extern void guigo3Ready(void);
@@ -12,6 +13,7 @@ extern void guigo3TitleChanged(int active, int maximized);
 extern void guigo3DialogFinished(unsigned long long id, int status, char **paths, int count);
 extern int guigo3AllowNavigation(const char *uri, int new_window, int user_gesture);
 extern void guigo3NavigationStarted(void);
+extern void guigo3PrintFinished(unsigned long long id, int status, char *message);
 
 typedef void *(*manager_new_fn)(void);
 typedef void *(*view_with_manager_fn)(void *);
@@ -35,6 +37,14 @@ typedef struct {
 } GuigoNavigation;
 
 static GtkWidget *guigo_window;
+static GtkWidget *guigo_webview;
+static void *guigo_webkit;
+static GHashTable *guigo_print_jobs;
+static GHashTable *guigo_print_pending;
+static GMutex guigo_print_lock;
+static int guigo_print_modal;
+static gboolean guigo_close_pending;
+static gboolean guigo_quit_pending;
 static GtkWidget *guigo_overlay;
 static GtkWidget *guigo_drag;
 static GtkCssProvider *guigo_caption_style;
@@ -251,15 +261,46 @@ int guigo3DialogStart(unsigned long long id, int mode, const char *title,
     return 1;
 }
 
-static gboolean guigo_delete(GtkWidget *widget, GdkEvent *event, gpointer data) {
-    return guigo3CanClose() ? FALSE : TRUE;
+static void guigo_cancel_print_dialog(GtkWidget *owner) {
+    GList *windows = gtk_window_list_toplevels();
+    for (GList *entry = windows; entry; entry = entry->next) {
+        GtkWidget *dialog = entry->data;
+        if (GTK_IS_DIALOG(dialog) && gtk_window_get_transient_for(GTK_WINDOW(dialog)) == GTK_WINDOW(owner) &&
+            !strcmp(G_OBJECT_TYPE_NAME(dialog), "GtkPrintUnixDialog"))
+            gtk_dialog_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
+    }
+    g_list_free(windows);
 }
+
+static void guigo_request_close(void) {
+    if (!guigo_window) return;
+    if (guigo_print_modal) {
+        guigo_close_pending = TRUE;
+        guigo_cancel_print_dialog(guigo_window);
+    } else {
+        gtk_widget_destroy(guigo_window);
+    }
+}
+
+static gboolean guigo_delete(GtkWidget *widget, GdkEvent *event, gpointer data) {
+    if (guigo3CanClose()) guigo_request_close();
+    return TRUE;
+}
+
+static void guigo_print_shutdown(void);
 
 static void guigo_destroy(GtkWidget *widget, gpointer data) {
     guigo_window = NULL;
+    guigo_webview = NULL;
+    guigo_print_shutdown();
     if (guigo_active_dialog)
         guigo_dialog_response(guigo_active_dialog, GTK_RESPONSE_CANCEL, NULL);
-    gtk_main_quit();
+    if (guigo_print_modal) {
+        guigo_quit_pending = TRUE;
+        guigo_cancel_print_dialog(widget);
+    } else {
+        gtk_main_quit();
+    }
 }
 
 static gboolean guigo_navigation_policy(GtkWidget *view, void *decision, int kind, gpointer data) {
@@ -301,7 +342,7 @@ static void guigo_maximize(GtkButton *button, gpointer data) {
 
 static void guigo_close_button(GtkButton *button, gpointer data) {
     if (guigo3CanClose())
-        gtk_widget_destroy(guigo_window);
+        guigo_request_close();
 }
 
 static gboolean guigo_drag_position(GtkOverlay *overlay, GtkWidget *widget,
@@ -370,7 +411,7 @@ static void guigo_titlebar(GtkWidget *view, const char *colors) {
 }
 
 static gboolean guigo_close_idle(gpointer data) {
-    if (guigo_window) gtk_widget_destroy(guigo_window);
+    guigo_request_close();
     return G_SOURCE_REMOVE;
 }
 
@@ -456,6 +497,182 @@ void guigo3SetDrag(double x, double y, double width, double height) {
     g_idle_add(guigo_drag_idle, rect);
 }
 
+typedef struct {
+    unsigned long long id;
+    gint references;
+    guint source;
+    int dialog;
+    char *settings, *values, *error;
+    double width, height, top, right, bottom, left;
+    int landscape, has_margins;
+    GObject *operation;
+    gulong failed, finished;
+} GuigoPrintRequest;
+
+static void guigo_print_unref(gpointer data) {
+    GuigoPrintRequest *request = data;
+    if (!g_atomic_int_dec_and_test(&request->references)) return;
+    g_free(request->settings);
+    g_free(request->values);
+    g_free(request->error);
+    g_free(request);
+}
+
+static void guigo_print_complete(GuigoPrintRequest *request, int status) {
+    GObject *operation = request->operation;
+    if (request->failed) g_signal_handler_disconnect(operation, request->failed);
+    if (request->finished) g_signal_handler_disconnect(operation, request->finished);
+    g_hash_table_remove(guigo_print_jobs, operation);
+    guigo3PrintFinished(request->id, status, request->error);
+    g_object_unref(operation);
+    guigo_print_unref(request);
+}
+
+static void guigo_print_failed(GObject *operation, GError *error, gpointer data) {
+    GuigoPrintRequest *request = data;
+    g_free(request->error);
+    request->error = g_strdup(error ? error->message : "print failed");
+}
+
+static void guigo_print_finished(GObject *operation, gpointer data) {
+    GuigoPrintRequest *request = data;
+    guigo_print_complete(request, request->error ? 2 : 0);
+}
+
+static void guigo_print_shutdown(void) {
+    g_mutex_lock(&guigo_print_lock);
+    if (guigo_print_pending) {
+        GList *pending = g_hash_table_get_values(guigo_print_pending);
+        for (GList *entry = pending; entry; entry = entry->next) {
+            GuigoPrintRequest *request = entry->data;
+            guigo3PrintFinished(request->id, 3, NULL);
+            g_source_remove(request->source);
+        }
+        g_list_free(pending);
+        g_hash_table_destroy(guigo_print_pending);
+        guigo_print_pending = NULL;
+    }
+    g_mutex_unlock(&guigo_print_lock);
+    if (!guigo_print_jobs) return;
+    GList *jobs = g_hash_table_get_values(guigo_print_jobs);
+    for (GList *entry = jobs; entry; entry = entry->next)
+        guigo_print_complete(entry->data, 3);
+    g_list_free(jobs);
+}
+
+static gboolean guigo_print_idle(gpointer data) {
+    GuigoPrintRequest *request = data;
+    g_mutex_lock(&guigo_print_lock);
+    g_hash_table_remove(guigo_print_pending, GUINT_TO_POINTER(request->source));
+    g_mutex_unlock(&guigo_print_lock);
+    GObject *(*create)(void *) = dlsym(guigo_webkit, "webkit_print_operation_new");
+    void (*set_settings)(void *, GtkPrintSettings *) = dlsym(guigo_webkit, "webkit_print_operation_set_print_settings");
+    void (*set_page)(void *, GtkPageSetup *) = dlsym(guigo_webkit, "webkit_print_operation_set_page_setup");
+    void (*run)(void *) = dlsym(guigo_webkit, "webkit_print_operation_print");
+    int (*dialog)(void *, GtkWindow *) = dlsym(guigo_webkit, "webkit_print_operation_run_dialog");
+    if (!guigo_window || !guigo_webview || !create || !set_settings || !set_page || !run || !dialog) {
+        guigo3PrintFinished(request->id, 3, NULL);
+        return G_SOURCE_REMOVE;
+    }
+    GObject *operation = create(guigo_webview);
+    if (!operation) {
+        guigo3PrintFinished(request->id, 2, "could not create print operation");
+        return G_SOURCE_REMOVE;
+    }
+    GtkPrintSettings *settings = gtk_print_settings_new();
+    char **keys = g_strsplit(request->settings, "\n", -1);
+    char **values = g_strsplit(request->values, "\n", -1);
+    for (int index = 0; keys[index] && values[index]; index++)
+        if (*keys[index]) gtk_print_settings_set(settings, keys[index], values[index]);
+    g_strfreev(keys);
+    g_strfreev(values);
+    set_settings(operation, settings);
+    g_object_unref(settings);
+    if (request->width > 0 || request->landscape >= 0 || request->has_margins) {
+        GtkPageSetup *setup = gtk_page_setup_new();
+        if (request->width > 0) {
+            GList *papers = gtk_paper_size_get_paper_sizes(FALSE);
+            GtkPaperSize *paper = NULL;
+            for (GList *entry = papers; entry; entry = entry->next) {
+                if (fabs(gtk_paper_size_get_width(entry->data, GTK_UNIT_MM) - request->width) <= 0.5 &&
+                    fabs(gtk_paper_size_get_height(entry->data, GTK_UNIT_MM) - request->height) <= 0.5) {
+                    paper = gtk_paper_size_copy(entry->data);
+                    break;
+                }
+            }
+            g_list_free_full(papers, (GDestroyNotify)gtk_paper_size_free);
+            if (!paper) paper = gtk_paper_size_new_custom("guigo-paper", "Custom", request->width, request->height, GTK_UNIT_MM);
+            gtk_page_setup_set_paper_size(setup, paper);
+            gtk_paper_size_free(paper);
+        }
+        if (request->landscape >= 0)
+            gtk_page_setup_set_orientation(setup, request->landscape ? GTK_PAGE_ORIENTATION_LANDSCAPE : GTK_PAGE_ORIENTATION_PORTRAIT);
+        if (request->has_margins) {
+            gtk_page_setup_set_top_margin(setup, request->top, GTK_UNIT_MM);
+            gtk_page_setup_set_right_margin(setup, request->right, GTK_UNIT_MM);
+            gtk_page_setup_set_bottom_margin(setup, request->bottom, GTK_UNIT_MM);
+            gtk_page_setup_set_left_margin(setup, request->left, GTK_UNIT_MM);
+        }
+        set_page(operation, setup);
+        g_object_unref(setup);
+    }
+    request->operation = operation;
+    g_atomic_int_inc(&request->references);
+    request->failed = g_signal_connect(operation, "failed", G_CALLBACK(guigo_print_failed), request);
+    request->finished = g_signal_connect(operation, "finished", G_CALLBACK(guigo_print_finished), request);
+    g_hash_table_insert(guigo_print_jobs, operation, request);
+    g_object_ref(operation);
+    if (request->dialog) {
+        guigo_print_modal++;
+        GtkWidget *view = g_object_ref(guigo_webview);
+        int response = dialog(operation, GTK_WINDOW(guigo_window));
+        if (response != 0 && g_hash_table_contains(guigo_print_jobs, operation))
+            guigo_print_complete(request, 1);
+        g_object_unref(view);
+        guigo_print_modal--;
+        if (!guigo_print_modal && guigo_close_pending) {
+            guigo_close_pending = FALSE;
+            guigo_request_close();
+        }
+        if (!guigo_print_modal && guigo_quit_pending) {
+            guigo_quit_pending = FALSE;
+            gtk_main_quit();
+        }
+    } else {
+        run(operation);
+    }
+    g_object_unref(operation);
+    return G_SOURCE_REMOVE;
+}
+
+int guigo3Print(unsigned long long id, int dialog, const char *settings, const char *values,
+                double width, double height, int landscape, int has_margins,
+                double top, double right, double bottom, double left) {
+    g_mutex_lock(&guigo_print_lock);
+    if (!guigo_print_pending) {
+        g_mutex_unlock(&guigo_print_lock);
+        return 0;
+    }
+    GuigoPrintRequest *request = g_new0(GuigoPrintRequest, 1);
+    request->references = 1;
+    request->id = id;
+    request->dialog = dialog;
+    request->settings = g_strdup(settings);
+    request->values = g_strdup(values);
+    request->width = width;
+    request->height = height;
+    request->landscape = landscape;
+    request->has_margins = has_margins;
+    request->top = top;
+    request->right = right;
+    request->bottom = bottom;
+    request->left = left;
+    request->source = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, guigo_print_idle, request, guigo_print_unref);
+    g_hash_table_insert(guigo_print_pending, GUINT_TO_POINTER(request->source), request);
+    g_mutex_unlock(&guigo_print_lock);
+    return 1;
+}
+
 int guigo3Run(const char *url, const char *script, const char *title,
              int width, int height, int min_width, int min_height,
              int content_titlebar, int maximized, int hidden, const char *colors,
@@ -483,6 +700,11 @@ int guigo3Run(const char *url, const char *script, const char *title,
         return 2;
     }
     g_atomic_pointer_set(&guigo_main_thread, g_thread_self());
+    guigo_webkit = webkit;
+    guigo_print_jobs = g_hash_table_new(g_direct_hash, g_direct_equal);
+    g_mutex_lock(&guigo_print_lock);
+    guigo_print_pending = g_hash_table_new(g_direct_hash, g_direct_equal);
+    g_mutex_unlock(&guigo_print_lock);
     void *manager = manager_new();
     void *user_script = script_new(script, 0, 0, NULL, NULL);
     add_script(manager, user_script);
@@ -490,10 +712,15 @@ int guigo3Run(const char *url, const char *script, const char *title,
     GtkWidget *view = GTK_WIDGET(view_new(manager));
     g_object_unref(manager);
     if (!view) {
+        guigo_print_shutdown();
+        g_hash_table_destroy(guigo_print_jobs);
+        guigo_print_jobs = NULL;
+        guigo_webkit = NULL;
         g_atomic_pointer_set(&guigo_main_thread, NULL);
         dlclose(webkit);
         return 3;
     }
+    guigo_webview = view;
     g_signal_connect(view, "decide-policy", G_CALLBACK(guigo_navigation_policy), &navigation);
     g_signal_connect(view, "load-changed", G_CALLBACK(guigo_load_changed), NULL);
     GObject *settings = get_settings ? get_settings(view) : NULL;
@@ -529,6 +756,11 @@ int guigo3Run(const char *url, const char *script, const char *title,
     guigo_notify(guigo_window, NULL);
     load_uri(view, url);
     gtk_main();
+    guigo_print_shutdown();
+    g_hash_table_destroy(guigo_print_jobs);
+    guigo_print_jobs = NULL;
+    guigo_webview = NULL;
+    guigo_webkit = NULL;
     if (guigo_caption_style) {
         gtk_style_context_remove_provider_for_screen(gdk_screen_get_default(),
             GTK_STYLE_PROVIDER(guigo_caption_style));
