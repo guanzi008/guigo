@@ -34,7 +34,7 @@ import (
 // 窗口单实例激活属性名与绑定等待上限
 const (
 	instanceActiveProperty = "GUIGo.Instance.Active"
-	maxWindowBindHold      = 1500 * time.Millisecond
+	maxWindowBindHold      = 5 * time.Second
 )
 
 // 窗口单实例序列号、枚举上下文表及原生枚举回调
@@ -314,12 +314,12 @@ func instanceDesktopManager() *comObject {
 	return manager
 }
 
-// instanceOnCurrentDesktop 查询窗口是否属于当前虚拟桌面，隐藏或未登记桌面状态的窗口允许匹配
+// instanceOnCurrentDesktop 查询窗口是否属于当前虚拟桌面，无虚拟桌面接口、隐藏或未登记桌面状态的窗口均允许匹配
 // 入参: manager 查询接口, hwnd 窗口句柄
 // 返回: bool 是否允许按当前桌面匹配
 func instanceOnCurrentDesktop(manager *comObject, hwnd uintptr) bool {
 	if manager == nil {
-		return false
+		return true
 	}
 	visible, _, _ := user32.NewProc("IsWindowVisible").Call(hwnd)
 	if visible == 0 {

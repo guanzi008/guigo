@@ -7,7 +7,7 @@ go get -u github.com/xiaoqidun/guigo
 ```
 
 # 应用案例
-[OFDGo](https://github.com/xiaoqidun/ofdgo)：基于 GUIGo 构建桌面版 OFD、PDF 阅读与编辑工具
+[OFDGo](https://github.com/xiaoqidun/ofdgo)：基于 GUIGo 构建桌面版 OFD、PDF、XPS 阅读与编辑工具
 
 # 系统依赖
 ## Windows
@@ -26,4 +26,4 @@ apt-get install libwebkitgtk-6.0-4
 模块路径仍是 `github.com/xiaoqidun/guigo`。OFDGo 的 `go.mod` 固定引用这个 fork。
 
 # 授权协议
-本项目使用 [Apache License 2.0](https://github.com/xiaoqidun/guigo/blob/main/LICENSE) 授权协议
+本项目基于 [Apache License 2.0](https://github.com/xiaoqidun/guigo/blob/main/LICENSE) 协议开源，版权与署名声明详见 [NOTICE](https://github.com/xiaoqidun/guigo/blob/main/NOTICE) 文件

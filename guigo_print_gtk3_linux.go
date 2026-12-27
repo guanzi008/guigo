@@ -20,6 +20,7 @@ import (
 
 type gtk3PrintJob struct {
 	window *nativeWindow
+	token  *printToken
 	result chan error
 }
 
@@ -48,6 +49,17 @@ func (window *nativeWindow) print(ctx context.Context, options PrintOptions) (Pr
 	return window.runPrint(ctx, options, false)
 }
 
+func (window *nativeWindow) printing() bool {
+	return !window.closed.Load() && window.printTrack.activeNow()
+}
+
+func (window *nativeWindow) waitPrint(ctx context.Context) error {
+	if window.closed.Load() {
+		return ErrClosed
+	}
+	return window.printTrack.wait(ctx, window.pageCtx.Done())
+}
+
 func (window *nativeWindow) runPrint(ctx context.Context, options PrintOptions, dialog bool) (PrintResult, error) {
 	if err := ctx.Err(); err != nil {
 		return PrintResult{}, err
@@ -58,7 +70,18 @@ func (window *nativeWindow) runPrint(ctx context.Context, options PrintOptions, 
 	if options.HeadersFooters != nil && *options.HeadersFooters || options.Backgrounds != nil {
 		return PrintResult{}, ErrPrintUnsupported
 	}
-	if !window.printBusy.CompareAndSwap(false, true) {
+	if !dialog && options.PaperID != "" {
+		paper, err := resolveCUPSPaper(ctx, options.Printer, options.PaperID)
+		if err != nil {
+			return PrintResult{}, err
+		}
+		options.Width, options.Height = paper.Width, paper.Height
+		if err := validatePrintMargins(options.Width, options.Height, options.Orientation, options.Margins); err != nil {
+			return PrintResult{}, err
+		}
+	}
+	token, ok := window.printTrack.begin()
+	if !ok {
 		return PrintResult{}, ErrPrintBusy
 	}
 	keys, values := []string{}, []string{}
@@ -92,7 +115,7 @@ func (window *nativeWindow) runPrint(ctx context.Context, options PrintOptions, 
 	if options.PageRanges != "" {
 		ranges, err := printPageRanges(options.PageRanges)
 		if err != nil {
-			window.printBusy.Store(false)
+			window.printTrack.end(token)
 			return PrintResult{}, err
 		}
 		parts := make([]string, len(ranges))
@@ -114,14 +137,14 @@ func (window *nativeWindow) runPrint(ctx context.Context, options PrintOptions, 
 		orientation = cBool(options.Orientation == PrintOrientationLandscape)
 	}
 	id := gtk3NextPrint.Add(1)
-	job := &gtk3PrintJob{window: window, result: make(chan error, 1)}
+	job := &gtk3PrintJob{window: window, token: token, result: make(chan error, 1)}
 	gtk3PrintJobs.Store(id, job)
 	started := C.guigo3Print(C.ulonglong(id), cBool(dialog), keyData, valueData,
 		C.double(options.Width), C.double(options.Height), orientation,
 		cBool(options.Margins != nil), C.double(margins.Top), C.double(margins.Right), C.double(margins.Bottom), C.double(margins.Left))
 	if started == 0 {
 		gtk3PrintJobs.Delete(id)
-		window.printBusy.Store(false)
+		window.printTrack.end(token)
 		return PrintResult{}, ErrClosed
 	}
 	select {
@@ -141,7 +164,7 @@ func guigo3PrintFinished(id C.ulonglong, status C.int, message *C.char) {
 		return
 	}
 	job := value.(*gtk3PrintJob)
-	job.window.printBusy.Store(false)
+	job.window.printTrack.end(job.token)
 	var err error
 	switch status {
 	case 1:

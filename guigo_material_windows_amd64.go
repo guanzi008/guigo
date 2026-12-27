@@ -41,7 +41,25 @@ func systemDark() bool {
 	return err == nil && value == 0
 }
 
-// setWindowMaterial 在宿主线程切换材质，失败时恢复当前窗口外观
+// windowsBackgroundColor 将已校验的CSS十六进制底色编码为COREWEBVIEW2_COLOR寄存器值
+// 入参: raw CSS十六进制颜色，空值返回纯白
+// 返回: uintptr WebView2背景色值
+func windowsBackgroundColor(raw string) uintptr {
+	if raw == "" {
+		return 0xffffffff
+	}
+	c, ok := parseHexColor(raw)
+	if !ok {
+		return 0xffffffff
+	}
+	a := uint8(0xff)
+	if c.a == 0 {
+		a = 0
+	}
+	return uintptr(a) | uintptr(c.r)<<8 | uintptr(c.g)<<16 | uintptr(c.b)<<24
+}
+
+// setWindowMaterial 在宿主线程切换材质并同步标题栏裁剪，失败时恢复当前窗口外观
 // 入参: material 已校验的窗口材质
 // 返回: error 系统材质或WebView错误
 func (n *nativeWindow) setWindowMaterial(material WindowMaterial) error {
@@ -51,13 +69,65 @@ func (n *nativeWindow) setWindowMaterial(material WindowMaterial) error {
 		}
 		previous := n.options.WindowMaterial
 		n.options.WindowMaterial = material
+		n.invalidateTitleBarCache()
+		if n.titleBarPending {
+			n.titleBarNeedsRecheck = true
+		}
 		if err := n.applyWindowMaterial(); err != nil {
 			n.options.WindowMaterial = previous
-			return errors.Join(err, n.applyWindowMaterial())
+			n.invalidateTitleBarCache()
+			return errors.Join(err, n.applyWindowMaterial(), n.layoutTitleBarWith(true))
+		}
+		if err := n.layoutTitleBarWith(true); err != nil {
+			n.options.WindowMaterial = previous
+			n.invalidateTitleBarCache()
+			return errors.Join(err, n.applyWindowMaterial(), n.layoutTitleBarWith(true))
 		}
 		n.publishTitleBarChange(false)
 		return nil
 	})
+}
+
+// setBackgroundColor 在宿主线程更新纯色模式窗口画刷与WebView默认背景色
+// 入参: color 已校验的CSS十六进制颜色或空值
+// 返回: error 背景设置错误
+func (n *nativeWindow) setBackgroundColor(color string) error {
+	return n.invoke(func() error {
+		if n.options.BackgroundColor == color {
+			return nil
+		}
+		previous := n.options.BackgroundColor
+		n.options.BackgroundColor = color
+		n.updateBackgroundBrush()
+		if n.options.WindowMaterial == WindowSolid {
+			if n.controller != nil {
+				if err := n.applyWindowBackground(); err != nil {
+					n.options.BackgroundColor = previous
+					n.updateBackgroundBrush()
+					return err
+				}
+			}
+			if n.hwnd != 0 {
+				procRedrawWindow.Call(n.hwnd, 0, 0, 0x5)
+			}
+		}
+		return nil
+	})
+}
+
+// updateBackgroundBrush 按当前BackgroundColor重建纯色背景GDI画刷并释放旧句柄
+func (n *nativeWindow) updateBackgroundBrush() {
+	if n.bgBrush != 0 {
+		procDeleteObject.Call(n.bgBrush)
+		n.bgBrush = 0
+	}
+	if n.options.BackgroundColor == "" {
+		return
+	}
+	if c, ok := parseHexColor(n.options.BackgroundColor); ok && c.a != 0 {
+		colorRef := uintptr(uint32(c.r) | uint32(c.g)<<8 | uint32(c.b)<<16)
+		n.bgBrush, _, _ = procCreateSolidBrush.Call(colorRef)
+	}
 }
 
 // applyWindowBackdrop 设置当前窗口的DWM背景材质
@@ -70,7 +140,7 @@ func (n *nativeWindow) applyWindowBackdrop() error {
 	case WindowAcrylic:
 		material = 3
 	}
-	hr, _, _ := dwmapi.NewProc("DwmSetWindowAttribute").Call(n.hwnd, 38, uintptr(unsafe.Pointer(&material)), unsafe.Sizeof(material))
+	hr, _, _ := procDwmSetWindowAttribute.Call(n.hwnd, 38, uintptr(unsafe.Pointer(&material)), unsafe.Sizeof(material))
 	return hresult(hr)
 }
 
@@ -86,19 +156,23 @@ func (n *nativeWindow) applyWindowMaterial() error {
 	if err := n.applyWindowBackground(); err != nil {
 		return err
 	}
-	return n.applyTitleBarColors(n.currentTitleBarInfo().Active)
+	n.titleBarColorApplied = false
+	return n.applyTitleBarColors(n.isActive())
 }
 
-// initializeWindowMaterial 在非纯色模式下初始化窗口材质与WebView透明底色
+// initializeWindowMaterial 在非纯色模式下初始化窗口材质与透明底色，纯色模式按需预设WebView背景色
 // 返回: error WebView接口或背景设置错误
 func (n *nativeWindow) initializeWindowMaterial() error {
 	if n.options.WindowMaterial == WindowSolid {
+		if n.options.BackgroundColor != "" {
+			return n.applyWindowBackground()
+		}
 		return nil
 	}
 	return n.applyWindowMaterial()
 }
 
-// applyWindowBackground 根据当前材质设置WebView底色
+// applyWindowBackground 根据当前材质与预设底色设置WebView默认背景色
 // 返回: error WebView接口或背景设置错误
 func (n *nativeWindow) applyWindowBackground() error {
 	iid := guid("{C979903E-D4CA-4228-92EB-47EE3FA96EAB}")
@@ -109,20 +183,53 @@ func (n *nativeWindow) applyWindowBackground() error {
 	defer release(controller)
 	color := uintptr(0)
 	if n.options.WindowMaterial == WindowSolid {
-		color = 0xffffffff
+		color = windowsBackgroundColor(n.options.BackgroundColor)
 	}
-	return hresult(com(controller, 27, color))
+	return hresult(com1(controller, 27, color))
+}
+
+// titleBarFrameTop 返回纯色内容标题栏模式下顶部DWM延伸区的物理高度
+// 返回: int32 顶部延伸物理高度
+func (n *nativeWindow) titleBarFrameTop() int32 {
+	return n.titleBarFrameTopWith(n.titleBarOffset(), n.titleBarBorder())
+}
+
+// titleBarFrameTopWith 使用已测算的偏移与顶边框厚度计算顶部DWM延伸区物理高度
+// 入参: offset 最大化纵向偏移, border 顶边框厚度
+// 返回: int32 顶部延伸物理高度
+func (n *nativeWindow) titleBarFrameTopWith(offset, border int32) int32 {
+	top := n.titleBarMetric(4) + border + offset
+	if n.titleBarCacheValid && n.lastDPI == n.dpi && n.lastZoomed == (offset != 0) {
+		top = max(top, n.cachedTitleHeight+offset)
+	}
+	return top
 }
 
 // extendWindowFrame 将系统材质延伸到客户区，纯色模式恢复原有标题栏范围
 // 返回: error 系统边框设置错误
 func (n *nativeWindow) extendWindowFrame() error {
+	return n.extendWindowFrameWith(n.titleBarOffset(), n.titleBarBorder())
+}
+
+// extendWindowFrameWith 使用已测算的偏移与顶边框厚度延伸系统窗口边框，边距未变时直接短路
+// 入参: offset 最大化纵向偏移, border 顶边框厚度
+// 返回: error 系统边框设置错误
+func (n *nativeWindow) extendWindowFrameWith(offset, border int32) error {
 	var margins [4]int32
 	if n.options.WindowMaterial != WindowSolid {
 		margins = [4]int32{-1, -1, -1, -1}
 	} else if n.options.TitleBar == TitleBarContent {
-		margins[2] = n.titleBarMetric(4) + n.titleBarBorder() + n.titleBarOffset()
+		margins[2] = n.titleBarFrameTopWith(offset, border)
 	}
-	hr, _, _ := dwmapi.NewProc("DwmExtendFrameIntoClientArea").Call(n.hwnd, uintptr(unsafe.Pointer(&margins)))
-	return hresult(hr)
+	if n.frameMarginsApplied && n.appliedFrameMargins == margins {
+		return nil
+	}
+	n.frameMarginsApplied = false
+	hr, _, _ := procDwmExtendFrameIntoClientArea.Call(n.hwnd, uintptr(unsafe.Pointer(&margins)))
+	if err := hresult(hr); err != nil {
+		return err
+	}
+	n.appliedFrameMargins = margins
+	n.frameMarginsApplied = true
+	return nil
 }

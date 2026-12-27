@@ -16,11 +16,14 @@
 
 package guigo
 
+// parsedResourceOrigin 预解析当前平台的宿主来源以加速高频同源判定
+var parsedResourceOrigin = parseOrigin(resourceOrigin)
+
 // localURL 判断请求是否属于宿主来源
 // 入参: raw 资源地址
 // 返回: bool 是否属于宿主来源
 func localURL(raw string) bool {
-	return localResource(resourceOrigin, raw)
+	return parsedResourceOrigin.match(raw)
 }
 
 // resourceURL 构造宿主资源地址

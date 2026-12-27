@@ -10,7 +10,7 @@
 extern int guigo3CanClose(void);
 extern void guigo3Ready(void);
 extern void guigo3TitleChanged(int active, int maximized);
-extern void guigo3DialogFinished(unsigned long long id, int status, char **paths, int count);
+extern void guigo3DialogFinished(unsigned long long id, int status, char **paths, int count, int filter_index);
 extern int guigo3AllowNavigation(const char *uri, int new_window, int user_gesture);
 extern void guigo3NavigationStarted(void);
 extern void guigo3PrintFinished(unsigned long long id, int status, char *message);
@@ -150,7 +150,11 @@ static void guigo_dialog_response(GtkNativeDialog *dialog, gint response, gpoint
         for (GSList *item = selected; item; item = item->next) paths[i++] = item->data;
         g_slist_free(selected);
     }
-    guigo3DialogFinished(id, count > 0, paths, count);
+    GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
+    GSList *filters = gtk_file_chooser_list_filters(chooser);
+    int filter_index = g_slist_index(filters, gtk_file_chooser_get_filter(chooser));
+    g_slist_free(filters);
+    guigo3DialogFinished(id, count > 0, paths, count, filter_index);
     for (int i = 0; i < count; i++) g_free(paths[i]);
     g_free(paths);
     gtk_native_dialog_destroy(dialog);
@@ -160,7 +164,7 @@ static void guigo_dialog_response(GtkNativeDialog *dialog, gint response, gpoint
 static gboolean guigo_dialog_idle(gpointer data) {
     GuigoDialogRequest *request = data;
     if (!guigo_window) {
-        guigo3DialogFinished(request->id, -1, NULL, 0);
+        guigo3DialogFinished(request->id, -1, NULL, 0, -1);
         return G_SOURCE_REMOVE;
     }
     GtkFileChooserAction action = GTK_FILE_CHOOSER_ACTION_OPEN;
@@ -172,7 +176,7 @@ static gboolean guigo_dialog_idle(gpointer data) {
     GtkFileChooserNative *dialog = gtk_file_chooser_native_new(
         title, GTK_WINDOW(guigo_window), action, NULL, NULL);
     if (!dialog) {
-        guigo3DialogFinished(request->id, -1, NULL, 0);
+        guigo3DialogFinished(request->id, -1, NULL, 0, -1);
         return G_SOURCE_REMOVE;
     }
     GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
@@ -434,6 +438,19 @@ static gboolean guigo_hide_idle(gpointer data) {
 
 void guigo3Hide(void) { g_idle_add(guigo_hide_idle, NULL); }
 
+static gboolean guigo_background_idle(gpointer data) {
+    if (!guigo_webview || !guigo_webkit) return G_SOURCE_REMOVE;
+    void (*set_color)(void *, const GdkRGBA *) = dlsym(guigo_webkit, "webkit_web_view_set_background_color");
+    GdkRGBA color;
+    if (set_color && gdk_rgba_parse(&color, data)) set_color(guigo_webview, &color);
+    return G_SOURCE_REMOVE;
+}
+
+void guigo3SetBackground(const char *color) {
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, guigo_background_idle,
+                    g_strdup(*color ? color : "#ffffff"), g_free);
+}
+
 static gboolean guigo_title_idle(gpointer data) {
     if (guigo_window) gtk_window_set_title(GTK_WINDOW(guigo_window), (char *)data);
     g_free(data);
@@ -675,7 +692,7 @@ int guigo3Print(unsigned long long id, int dialog, const char *settings, const c
 
 int guigo3Run(const char *url, const char *script, const char *title,
              int width, int height, int min_width, int min_height,
-             int content_titlebar, int maximized, int hidden, const char *colors,
+             int content_titlebar, int maximized, int hidden, const char *colors, const char *background,
              const unsigned char *icon, int icon_length) {
     void *webkit = dlopen("libwebkit2gtk-4.0.so.37", RTLD_NOW | RTLD_LOCAL);
     if (!webkit) return 1;
@@ -721,6 +738,7 @@ int guigo3Run(const char *url, const char *script, const char *title,
         return 3;
     }
     guigo_webview = view;
+    if (*background) guigo_background_idle((gpointer)background);
     g_signal_connect(view, "decide-policy", G_CALLBACK(guigo_navigation_policy), &navigation);
     g_signal_connect(view, "load-changed", G_CALLBACK(guigo_load_changed), NULL);
     GObject *settings = get_settings ? get_settings(view) : NULL;

@@ -16,6 +16,7 @@
 package guigo
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -27,9 +28,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
+// 窗口标题栏显示模式常量
 const (
 	// TitleBarSystem 使用系统标题栏，为默认值
 	TitleBarSystem TitleBarMode = "system"
@@ -37,6 +42,7 @@ const (
 	TitleBarContent TitleBarMode = "content"
 )
 
+// 窗口背景材质常量
 const (
 	// WindowSolid 使用纯色窗口材质，为默认值
 	WindowSolid WindowMaterial = "solid"
@@ -46,6 +52,15 @@ const (
 	WindowAcrylic WindowMaterial = "acrylic"
 )
 
+// 内部缓冲池上限、事件队列容量与主线程单批调度预算常量
+const (
+	maxPooledJSONBuffer = 4 << 20
+	maxPendingEvents    = 1024
+	maxQueuedDrainBatch = 64
+	maxQueuedDrainTime  = 4 * time.Millisecond
+)
+
+// 宿主公开错误值与内部复用对象池
 var (
 	// ErrUnsupportedPlatform 表示当前平台没有可用宿主实现
 	ErrUnsupportedPlatform = errors.New("unsupported platform")
@@ -59,19 +74,41 @@ var (
 	ErrDialogBusy = errors.New("another dialog is active")
 	// ErrRuntimeUnavailable 表示系统原生浏览器或窗口运行时不可用
 	ErrRuntimeUnavailable = errors.New("native runtime unavailable")
+	// ErrEventQueueFull 表示窗口待发事件队列已满
+	ErrEventQueueFull = errors.New("event queue full")
+	// jsonBufferPool 复用关闭HTML转义的JSON编码缓冲
+	jsonBufferPool = sync.Pool{
+		New: func() any {
+			jb := &jsonBuffer{}
+			jb.buf.Grow(4096)
+			jb.enc = json.NewEncoder(&jb.buf)
+			jb.enc.SetEscapeHTML(false)
+			return jb
+		},
+	}
+	// invokeResultPool 复用主线程同步调用结果Channel
+	invokeResultPool = sync.Pool{
+		New: func() any {
+			return make(chan error, 1)
+		},
+	}
 )
 
-// HandlerFunc 异步处理页面通过window.guigo.call(name, args, {signal})发起的调用
+// HandlerFunc 异步处理页面通过window.guigo.call(name, args, {signal})与window.guigo.callRaw(name, args, {signal})发起的调用
 // 支持Blob/ArrayBuffer/TypedArray二进制直传与BridgeError结构化错误，调用结束、取消或页面退出时取消上下文
-// 返回带Discard的Result时，上下文保持到页面确认接收或调用取消
+// call返回带Discard的Result时上下文保持到页面确认接收或取消；callRaw返回带RawBytes或RawParts的Result时以单次HTTP响应直出并在写完后触发Discard
 // 入参: ctx 调用上下文, args 已解码参数，二进制为[]byte
 // 返回: any 可JSON编码的值或Result, error 错误信息
 type HandlerFunc func(context.Context, any) (any, error)
 
-// Result 保存调用结果，Discard在结果未交付时异步释放资源，页面确认接收后不再调用
+// Result 保存调用结果，RawBytes或RawParts非空时供callRaw单次HTTP响应零拷贝直出原始JSON或二进制载荷，Discard在未交付或原始响应写完后释放资源
 type Result struct {
-	Value   any
-	Discard func()
+	Value       any
+	RawBytes    []byte
+	RawParts    [][]byte
+	ContentType string
+	Header      http.Header
+	Discard     func()
 }
 
 // TitleBarMode 定义窗口标题栏的显示方式
@@ -112,61 +149,86 @@ type TitleBarInfo struct {
 // Run启动时不加载WebView运行时也不创建数据目录，仅在首次创建窗口时按需解析UserDataDir或AppID
 // Icon与IconPath互斥，均要求边长不超过2048像素且不超过16MiB的正方形PNG，作为托盘与窗口默认图标
 // Instance传入OpenInstance返回的入口并由调用方关闭；OnReady在事件循环就绪后于后台执行，OnClose在宿主退出后执行
+// OnSystemThemeChanged在系统深浅色外观切换时异步通知
 type AppOptions struct {
-	AppID       string
-	UserDataDir string
-	LibraryPath string
-	Icon        []byte
-	IconPath    string
-	Instance    *Instance
-	OnReady     func(*App)
-	OnError     func(error)
-	OnClose     func()
+	AppID                string
+	UserDataDir          string
+	LibraryPath          string
+	Icon                 []byte
+	IconPath             string
+	Instance             *Instance
+	OnReady              func(*App)
+	OnSystemThemeChanged func(bool)
+	OnError              func(error)
+	OnClose              func()
 }
 
 // WindowOptions 定义单个WebView窗口的几何、外观、内容资源及生命周期回调，路径前缀/__guigo/由宿主保留
 // UserDataDir与LibraryPath为空时沿用AppOptions配置，若均为空则按AppID使用默认数据目录
 // TitleBarColors非零时需启用TitleBarContent并提供全部四种颜色；WindowMaterial非纯色需系统支持，否则返回ErrUnsupportedPlatform
+// BackgroundColor使用CSS十六进制颜色(#RGB/#RGBA/#RRGGBB/#RRGGBBAA)预设原生背景色以消除冷启动闪白，运行期可用SetBackgroundColor更新
 // Icon与IconPath互斥且为空时沿用应用默认图标；Hidden为真时首屏加载完成后保持隐藏，可用Activate恢复
 // Width/Height零值默认1024x768，Min/Max零值不限，FixedSize生效时忽略Maximized
-// Handler非空时忽略FS，ResourceHandler返回nil, nil时回退到Handler或FS
+// Handler非空时忽略FS；FastResourceHandler在原生UI线程同步调用，不可阻塞或重入窗口方法，命中纯内存或无体响应时免后台调度直出，未命中时依次回退ResourceHandler、Handler或FS
+// MaxFastMemoryStreamBytes限制纯内存原生流直出阈值，零值默认4MiB；MaxConcurrentCalls限制页面调用并发上限，非正值默认max(32,GOMAXPROCS*2)；DirectCalls指定不占并发槽并享有额外待处理余量的轻量调用名
+// DevTools为假时按桌面应用关闭开发者工具、浏览器状态条、滑动导航、浏览器快捷键并仅保留编辑区右键菜单
+// OnNotify异步保序处理页面通过window.guigo.notify(name, args)发出的单向无回包通知
+// OnProcessFailed在浏览器或渲染进程异常终止导致窗口销毁前触发，允许宿主记录或提示后再销毁窗口
 type WindowOptions struct {
-	Title             string
-	TitleBar          TitleBarMode
-	TitleBarColors    TitleBarColors
-	WindowMaterial    WindowMaterial
-	Icon              []byte
-	IconPath          string
-	Width             int
-	Height            int
-	MinWidth          int
-	MinHeight         int
-	MaxWidth          int
-	MaxHeight         int
-	FixedSize         bool
-	Center            bool
-	Maximized         bool
-	Hidden            bool
-	UserDataDir       string
-	LibraryPath       string
-	EntryPath         string
-	FS                fs.FS
-	Handler           http.Handler
-	ResourceHandler   func(*http.Request) (*Resource, error)
-	Bindings          map[string]HandlerFunc
-	OnTitleBarChanged func(TitleBarInfo)
-	OnClosing         func(context.Context) bool
-	OnClose           func()
-	OnDrop            func([]string)
-	OnError           func(error)
+	Title                    string
+	TitleBar                 TitleBarMode
+	TitleBarColors           TitleBarColors
+	WindowMaterial           WindowMaterial
+	BackgroundColor          string
+	Icon                     []byte
+	IconPath                 string
+	Width                    int
+	Height                   int
+	MinWidth                 int
+	MinHeight                int
+	MaxWidth                 int
+	MaxHeight                int
+	FixedSize                bool
+	Center                   bool
+	Maximized                bool
+	Hidden                   bool
+	DevTools                 bool
+	UserDataDir              string
+	LibraryPath              string
+	EntryPath                string
+	FS                       fs.FS
+	Handler                  http.Handler
+	FastResourceHandler      func(method, rawURL, rangeHeader, ifNoneMatch string) (*Resource, bool)
+	ResourceHandler          func(*http.Request) (*Resource, error)
+	Bindings                 map[string]HandlerFunc
+	MaxFastMemoryStreamBytes int
+	MaxConcurrentCalls       int
+	DirectCalls              []string
+	OnNotify                 func(ctx context.Context, name string, value any)
+	OnTitleBarChanged        func(TitleBarInfo)
+	OnClosing                func(context.Context) bool
+	OnClose                  func()
+	OnDrop                   func([]string)
+	OnProcessFailed          func(error)
+	OnError                  func(error)
 }
 
-// Resource 提供已就绪的可寻址响应流，StatusCode零值默认200，为204或304时允许Body为nil，非空Body所有权交给宿主并由宿主关闭
+// Resource 提供已就绪的响应内容，Bytes与Parts优先于Body走纯内存快路径且调用方保证只读不可变，零关闭开销
+// ContentType、CacheControl、ETag与RawHeaders允许免分配http.Header映射直接输出响应头，与Header并存时以Header同名键优先
+// StatusCode零值默认200，为204或304时允许Bytes、Parts与Body均为空，非空Body所有权交给宿主并由宿主关闭
 // ResourceHandler返回nil, nil时回退到Handler或FS，范围请求需由处理器提供对应状态与区间内容
 type Resource struct {
-	StatusCode int
-	Header     http.Header
-	Body       io.ReadSeekCloser
+	StatusCode   int
+	Header       http.Header
+	ContentType  string
+	CacheControl string
+	ETag         string
+	RawHeaders   string
+	Bytes        []byte
+	Parts        [][]byte
+	Body         io.ReadSeekCloser
+	onDone       func()
+	onFail       func()
 }
 
 // FileFilter 定义文件类型显示名及分号分隔的通配符模式，如*.txt;*.md
@@ -181,6 +243,12 @@ type DialogOptions struct {
 	DefaultPath string
 	DefaultName string
 	Filters     []FileFilter
+}
+
+// SaveResult 描述保存文件对话框的选择结果，FilterIndex为选中过滤器在DialogOptions.Filters中的下标，不支持或未命中时为-1
+type SaveResult struct {
+	Path        string
+	FilterIndex int
 }
 
 // BridgeError 定义传递给JavaScript的结构化错误，Name为空时默认Error，Code为空时不传递
@@ -202,15 +270,54 @@ type Window struct {
 
 // envelope 表示双向消息信封
 type envelope struct {
-	ID        string `json:"id,omitempty"`
-	Type      string `json:"type"`
-	Name      string `json:"name,omitempty"`
-	Args      any    `json:"args,omitempty"`
-	Binary    bool   `json:"binary,omitempty"`
-	Value     any    `json:"value"`
-	Error     string `json:"error,omitempty"`
-	ErrorName string `json:"errorName,omitempty"`
-	Code      string `json:"code,omitempty"`
+	ID        string          `json:"id,omitempty"`
+	Type      string          `json:"type"`
+	Name      string          `json:"name,omitempty"`
+	Args      json.RawMessage `json:"args,omitempty"`
+	Binary    bool            `json:"binary,omitempty"`
+	NeedAck   bool            `json:"ack,omitempty"`
+	Value     any             `json:"value"`
+	Error     string          `json:"error,omitempty"`
+	ErrorName string          `json:"errorName,omitempty"`
+	Code      string          `json:"code,omitempty"`
+}
+
+// eventItem 表示单条待合并发送的页面事件载荷
+type eventItem struct {
+	Name  string `json:"name"`
+	Value any    `json:"value"`
+}
+
+// eventQueue 管理窗口有界待发事件队列与合并唤醒状态
+type eventQueue struct {
+	mu         sync.Mutex
+	items      [][]byte
+	drain      [][]byte
+	waiters    chan struct{}
+	generation uint64
+	ready      bool
+	scheduled  bool
+	closed     bool
+}
+
+// jsonBuffer 绑定池化字节缓冲与关闭HTML转义的JSON编码器
+type jsonBuffer struct {
+	buf bytes.Buffer
+	enc *json.Encoder
+}
+
+// contextMenuEntry 描述待过滤原生右键菜单项的保留标记与分隔符属性
+type contextMenuEntry struct {
+	keep      bool
+	separator bool
+}
+
+// rgbaColor 保存已解析的RGBA颜色通道值
+type rgbaColor struct {
+	r uint8
+	g uint8
+	b uint8
+	a uint8
 }
 
 // SupportsWindowMaterial 查询当前平台是否提供指定窗口材质，空值视为WindowSolid
@@ -274,117 +381,83 @@ func Run(ctx context.Context, options AppOptions) error {
 	return runApp(ctx, options)
 }
 
-// Quit 请求关闭全部托管组件并退出应用事件循环
-// 返回: error 请求投递错误
-func (a *App) Quit() error {
-	if a == nil || a.native == nil {
-		return ErrClosed
+// hexNibble 解码单个ASCII十六进制字符为四位数值
+// 入参: c ASCII字节
+// 返回: uint8 数值, bool 是否为合法十六进制字符
+func hexNibble(c byte) (uint8, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
 	}
-	return a.native.quit()
 }
 
-// Windows 返回当前尚未关闭的窗口快照
-// 返回: []*Window 活动窗口列表
-func (a *App) Windows() []*Window {
-	if a == nil || a.native == nil {
+// parseHexColor 解析通用CSS十六进制颜色(#RGB/#RGBA/#RRGGBB/#RRGGBBAA)
+// 入参: value CSS十六进制颜色文本
+// 返回: rgbaColor RGBA分量, bool 是否解析成功
+func parseHexColor(value string) (rgbaColor, bool) {
+	if len(value) == 0 || value[0] != '#' {
+		return rgbaColor{}, false
+	}
+	hexPart := value[1:]
+	switch len(hexPart) {
+	case 3, 4:
+		r, okR := hexNibble(hexPart[0])
+		g, okG := hexNibble(hexPart[1])
+		b, okB := hexNibble(hexPart[2])
+		if !okR || !okG || !okB {
+			return rgbaColor{}, false
+		}
+		a := uint8(0xff)
+		if len(hexPart) == 4 {
+			an, okA := hexNibble(hexPart[3])
+			if !okA {
+				return rgbaColor{}, false
+			}
+			a = an<<4 | an
+		}
+		return rgbaColor{r: r<<4 | r, g: g<<4 | g, b: b<<4 | b, a: a}, true
+	case 6, 8:
+		r1, ok1 := hexNibble(hexPart[0])
+		r2, ok2 := hexNibble(hexPart[1])
+		g1, ok3 := hexNibble(hexPart[2])
+		g2, ok4 := hexNibble(hexPart[3])
+		b1, ok5 := hexNibble(hexPart[4])
+		b2, ok6 := hexNibble(hexPart[5])
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+			return rgbaColor{}, false
+		}
+		a := uint8(0xff)
+		if len(hexPart) == 8 {
+			a1, ok7 := hexNibble(hexPart[6])
+			a2, ok8 := hexNibble(hexPart[7])
+			if !ok7 || !ok8 {
+				return rgbaColor{}, false
+			}
+			a = a1<<4 | a2
+		}
+		return rgbaColor{r: r1<<4 | r2, g: g1<<4 | g2, b: b1<<4 | b2, a: a}, true
+	default:
+		return rgbaColor{}, false
+	}
+}
+
+// validateBackgroundColor 校验窗口预设底色是否为合法CSS十六进制颜色或空值
+// 入参: value 窗口背景色文本
+// 返回: error 配色错误
+func validateBackgroundColor(value string) error {
+	if value == "" {
 		return nil
 	}
-	return a.native.listWindows()
-}
-
-// NewWindow 创建并初始化新的WebView窗口，窗口桥接就绪后返回句柄，支持多窗口并存
-// 入参: ctx 创建上下文, options 窗口选项
-// 返回: *Window 窗口句柄, error 创建或配置错误
-func (a *App) NewWindow(ctx context.Context, options WindowOptions) (*Window, error) {
-	if ctx == nil {
-		return nil, errors.New("nil context")
+	if _, ok := parseHexColor(value); !ok {
+		return errors.New("background color must use CSS hex format")
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if a == nil || a.native == nil {
-		return nil, ErrClosed
-	}
-	if err := validateWindow(&options); err != nil {
-		return nil, err
-	}
-	return a.native.newWindow(ctx, options)
-}
-
-// OpenFile 打开不依附窗口的单文件选择对话框
-// 入参: ctx 调用上下文, options 对话框选项
-// 返回: string 文件路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
-func (a *App) OpenFile(ctx context.Context, options DialogOptions) (string, error) {
-	if ctx == nil {
-		return "", errors.New("nil context")
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if a == nil || a.native == nil {
-		return "", ErrClosed
-	}
-	if err := validateDialog(options); err != nil {
-		return "", err
-	}
-	return a.native.dialog(ctx, nil, options, 0)
-}
-
-// OpenFiles 打开不依附窗口的多文件选择对话框
-// 入参: ctx 调用上下文, options 对话框选项
-// 返回: []string 文件路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
-func (a *App) OpenFiles(ctx context.Context, options DialogOptions) ([]string, error) {
-	if ctx == nil {
-		return nil, errors.New("nil context")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if a == nil || a.native == nil {
-		return nil, ErrClosed
-	}
-	if err := validateDialog(options); err != nil {
-		return nil, err
-	}
-	return a.native.dialogs(ctx, nil, options, 3)
-}
-
-// SaveFile 打开不依附窗口的保存文件对话框并提示覆盖已有文件
-// 入参: ctx 调用上下文, options 对话框选项
-// 返回: string 保存路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
-func (a *App) SaveFile(ctx context.Context, options DialogOptions) (string, error) {
-	if ctx == nil {
-		return "", errors.New("nil context")
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if a == nil || a.native == nil {
-		return "", ErrClosed
-	}
-	if err := validateDialog(options); err != nil {
-		return "", err
-	}
-	return a.native.dialog(ctx, nil, options, 1)
-}
-
-// OpenDirectory 打开不依附窗口的目录选择对话框
-// 入参: ctx 调用上下文, options 对话框选项
-// 返回: string 目录路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
-func (a *App) OpenDirectory(ctx context.Context, options DialogOptions) (string, error) {
-	if ctx == nil {
-		return "", errors.New("nil context")
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if a == nil || a.native == nil {
-		return "", ErrClosed
-	}
-	if err := validateDialog(options); err != nil {
-		return "", err
-	}
-	return a.native.dialog(ctx, nil, options, 2)
+	return nil
 }
 
 // validateTitleBarColors 校验内容标题栏的完整配色或系统默认值
@@ -405,6 +478,20 @@ func validateTitleBarColors(colors TitleBarColors) error {
 	return nil
 }
 
+// titleBarColorsDark 根据标题栏激活背景色亮度判断是否偏向深色外观
+// 入参: colors 已校验的标题栏配色
+// 返回: bool 是否偏向深色外观
+func titleBarColorsDark(colors TitleBarColors) bool {
+	if len(colors.Background) != 7 || colors.Background[0] != '#' {
+		return false
+	}
+	rgb, err := strconv.ParseUint(colors.Background[1:], 16, 24)
+	if err != nil {
+		return false
+	}
+	return ((rgb>>16)&0xff)*299+((rgb>>8)&0xff)*587+(rgb&0xff)*114 < 128000
+}
+
 // validateDialog 检查传入原生对话框的字符串
 // 入参: o 对话框选项
 // 返回: error 校验错误
@@ -421,10 +508,10 @@ func validateDialog(o DialogOptions) error {
 	return nil
 }
 
-// dispatch 校验调用并隔离业务处理器异常
-// 入参: ctx 调用上下文, bindings 方法集合, call 已解码请求
+// dispatchWithArgs 使用已解码参数调用业务处理器并隔离异常
+// 入参: ctx 调用上下文, bindings 方法集合, call 请求头信封, args 已解码参数
 // 返回: envelope 调用结果
-func dispatch(ctx context.Context, bindings map[string]HandlerFunc, call envelope) (reply envelope) {
+func dispatchWithArgs(ctx context.Context, bindings map[string]HandlerFunc, call envelope, args any) (reply envelope) {
 	reply.Type = "reply"
 	defer func() {
 		if recover() != nil {
@@ -446,7 +533,7 @@ func dispatch(ctx context.Context, bindings map[string]HandlerFunc, call envelop
 		reply.Error = "unknown method: " + call.Name
 		return
 	}
-	value, err := handler(ctx, call.Args)
+	value, err := handler(ctx, args)
 	if err != nil {
 		reply.Error = err.Error()
 		if reply.Error == "" {
@@ -467,25 +554,121 @@ func dispatch(ctx context.Context, bindings map[string]HandlerFunc, call envelop
 	return
 }
 
-// marshalReply 编码调用结果并保留编码错误的响应标识
+// acquireInvokeChan 从对象池获取用于主线程同步调用的结果Channel
+// 返回: chan error 单元素结果Channel
+func acquireInvokeChan() chan error {
+	return invokeResultPool.Get().(chan error)
+}
+
+// releaseInvokeChan 排空并归还主线程同步调用的结果Channel
+// 入参: ch 结果Channel
+func releaseInvokeChan(ch chan error) {
+	select {
+	case <-ch:
+	default:
+	}
+	invokeResultPool.Put(ch)
+}
+
+// encodeEventItem 将命名事件编码为紧凑JSON对象字节，供非阻塞队列批合并使用
+// 入参: name 非空事件名称, value 事件载荷
+// 返回: []byte JSON字节副本, error 编码错误
+func encodeEventItem(name string, value any) ([]byte, error) {
+	jb, raw, err := marshalJSONBuffer(eventItem{Name: name, Value: value})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	releaseJSONBuffer(jb)
+	return out, nil
+}
+
+// buildEventBatchBuffer 将一批已编码事件项合并为单条事件或事件批信封并写入池化缓冲
+// 入参: items 非空已编码事件对象切片
+// 返回: *jsonBuffer 池化缓冲, []byte 合并后的JSON字节
+func buildEventBatchBuffer(items [][]byte) (*jsonBuffer, []byte) {
+	jb := acquireJSONBuffer()
+	if len(items) == 1 && len(items[0]) >= 2 && items[0][0] == '{' {
+		jb.buf.Grow(len(items[0]) + 16)
+		jb.buf.WriteString(`{"type":"event",`)
+		jb.buf.Write(items[0][1:])
+		return jb, jb.buf.Bytes()
+	}
+	total := 28
+	for _, item := range items {
+		total += len(item) + 1
+	}
+	jb.buf.Grow(total)
+	jb.buf.WriteString(`{"type":"events","items":[`)
+	for i, item := range items {
+		if i > 0 {
+			jb.buf.WriteByte(',')
+		}
+		jb.buf.Write(item)
+	}
+	jb.buf.WriteString(`]}`)
+	return jb, jb.buf.Bytes()
+}
+
+// acquireJSONBuffer 从缓冲池取出已复位的JSON编码缓冲与编码器
+// 返回: *jsonBuffer 池化编码缓冲
+func acquireJSONBuffer() *jsonBuffer {
+	jb := jsonBufferPool.Get().(*jsonBuffer)
+	jb.buf.Reset()
+	return jb
+}
+
+// releaseJSONBuffer 将不超过容量上限的JSON编码缓冲归还缓冲池
+// 入参: jb 池化编码缓冲
+func releaseJSONBuffer(jb *jsonBuffer) {
+	if jb == nil || jb.buf.Cap() > maxPooledJSONBuffer {
+		return
+	}
+	jb.buf.Reset()
+	jsonBufferPool.Put(jb)
+}
+
+// marshalJSONBuffer 以不转义HTML的方式将值编码到池化缓冲区并去除末尾换行
+// 入参: value 待编码值
+// 返回: *jsonBuffer 池化编码缓冲, []byte 编码切片, error 编码错误
+func marshalJSONBuffer(value any) (*jsonBuffer, []byte, error) {
+	jb := acquireJSONBuffer()
+	if err := jb.enc.Encode(value); err != nil {
+		releaseJSONBuffer(jb)
+		return nil, nil, err
+	}
+	raw := jb.buf.Bytes()
+	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
+		raw = raw[:len(raw)-1]
+	}
+	return jb, raw, nil
+}
+
+// marshalReplyBuffer 将调用结果编码到池化缓冲区并保留编码错误的响应标识
 // 入参: reply 调用结果
-// 返回: []byte 响应数据
-func marshalReply(reply envelope) (data []byte) {
+// 返回: *jsonBuffer 池化编码缓冲, []byte 响应切片, bool 是否正常编码而未触发错误降级
+func marshalReplyBuffer(reply envelope) (jb *jsonBuffer, data []byte, ok bool) {
 	defer func() {
 		if recover() != nil {
+			releaseJSONBuffer(jb)
 			reply.Value = nil
+			reply.NeedAck = false
 			reply.Error = "result is not JSON encodable"
-			data, _ = json.Marshal(reply)
+			jb, data, _ = marshalJSONBuffer(reply)
+			ok = false
 		}
 	}()
-	data, err := json.Marshal(reply)
+	var err error
+	jb, data, err = marshalJSONBuffer(reply)
 	if err == nil {
-		return data
+		return jb, data, true
 	}
 	reply.Value = nil
+	reply.NeedAck = false
 	reply.Error = "result is not JSON encodable"
-	data, _ = json.Marshal(reply)
-	return data
+	jb, data, _ = marshalJSONBuffer(reply)
+	return jb, data, false
 }
 
 // validateAppID 检查应用标识及目录字符限制
@@ -572,6 +755,12 @@ func validateWindow(o *WindowOptions) error {
 			return err
 		}
 	}
+	if err := validateBackgroundColor(o.BackgroundColor); err != nil {
+		return err
+	}
+	if o.MaxFastMemoryStreamBytes < 0 {
+		return errors.New("invalid fast memory stream limit")
+	}
 	for _, value := range []string{o.Title, o.IconPath, o.EntryPath, o.LibraryPath, o.UserDataDir} {
 		if strings.ContainsRune(value, 0) {
 			return errors.New("option contains NUL")
@@ -607,7 +796,7 @@ func validateWindow(o *WindowOptions) error {
 	o.Width, o.Height = clampWindowSize(*o, o.Width, o.Height)
 	if o.Handler == nil {
 		if o.FS != nil {
-			o.Handler = fileHandler{http.FileServerFS(o.FS)}
+			o.Handler = fileHandler{Handler: http.FileServerFS(o.FS), fsys: o.FS}
 		} else {
 			o.Handler = http.NotFoundHandler()
 		}
@@ -620,6 +809,7 @@ func validateWindow(o *WindowOptions) error {
 		bindings[k] = v
 	}
 	o.Bindings = bindings
+	o.DirectCalls = append([]string(nil), o.DirectCalls...)
 	return nil
 }
 
@@ -640,6 +830,146 @@ func resolveUserDataDir(windowDir, appDir, appID string) (string, error) {
 	return filepath.Abs(dir)
 }
 
+// contextMenuRetention 计算桌面应用过滤后应保留的原生右键菜单项掩码，自动去除首尾及连续分隔符
+// 入参: entries 原菜单项的命令保留标记与分隔符属性
+// 返回: []bool 各位置保留掩码, int 保留的命令项总数
+func contextMenuRetention(entries []contextMenuEntry) ([]bool, int) {
+	keep := make([]bool, len(entries))
+	commands := 0
+	pendingSep := -1
+	for i, entry := range entries {
+		if entry.separator {
+			if commands > 0 && pendingSep < 0 {
+				pendingSep = i
+			}
+			continue
+		}
+		if !entry.keep {
+			continue
+		}
+		if pendingSep >= 0 {
+			keep[pendingSep] = true
+			pendingSep = -1
+		}
+		keep[i] = true
+		commands++
+	}
+	return keep, commands
+}
+
+// Quit 请求关闭全部托管组件并退出应用事件循环
+// 返回: error 请求投递错误
+func (a *App) Quit() error {
+	if a == nil || a.native == nil {
+		return ErrClosed
+	}
+	return a.native.quit()
+}
+
+// Windows 返回当前尚未关闭的窗口快照
+// 返回: []*Window 活动窗口列表
+func (a *App) Windows() []*Window {
+	if a == nil || a.native == nil {
+		return nil
+	}
+	return a.native.listWindows()
+}
+
+// NewWindow 创建并初始化新的WebView窗口，窗口桥接就绪后返回句柄，支持多窗口并存
+// 入参: ctx 创建上下文, options 窗口选项
+// 返回: *Window 窗口句柄, error 创建或配置错误
+func (a *App) NewWindow(ctx context.Context, options WindowOptions) (*Window, error) {
+	if ctx == nil {
+		return nil, errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if a == nil || a.native == nil {
+		return nil, ErrClosed
+	}
+	if err := validateWindow(&options); err != nil {
+		return nil, err
+	}
+	return a.native.newWindow(ctx, options)
+}
+
+// OpenFile 打开不依附窗口的单文件选择对话框
+// 入参: ctx 调用上下文, options 对话框选项
+// 返回: string 文件路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (a *App) OpenFile(ctx context.Context, options DialogOptions) (string, error) {
+	if ctx == nil {
+		return "", errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if a == nil || a.native == nil {
+		return "", ErrClosed
+	}
+	if err := validateDialog(options); err != nil {
+		return "", err
+	}
+	return a.native.dialog(ctx, nil, options, 0)
+}
+
+// OpenFiles 打开不依附窗口的多文件选择对话框
+// 入参: ctx 调用上下文, options 对话框选项
+// 返回: []string 文件路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (a *App) OpenFiles(ctx context.Context, options DialogOptions) ([]string, error) {
+	if ctx == nil {
+		return nil, errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if a == nil || a.native == nil {
+		return nil, ErrClosed
+	}
+	if err := validateDialog(options); err != nil {
+		return nil, err
+	}
+	return a.native.dialogs(ctx, nil, options, 3)
+}
+
+// SaveFile 打开不依附窗口的保存文件对话框并提示覆盖已有文件
+// 入参: ctx 调用上下文, options 对话框选项
+// 返回: SaveResult 保存路径及选中过滤器下标, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (a *App) SaveFile(ctx context.Context, options DialogOptions) (SaveResult, error) {
+	if ctx == nil {
+		return SaveResult{}, errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return SaveResult{}, err
+	}
+	if a == nil || a.native == nil {
+		return SaveResult{}, ErrClosed
+	}
+	if err := validateDialog(options); err != nil {
+		return SaveResult{}, err
+	}
+	return a.native.saveDialog(ctx, nil, options)
+}
+
+// OpenDirectory 打开不依附窗口的目录选择对话框
+// 入参: ctx 调用上下文, options 对话框选项
+// 返回: string 目录路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (a *App) OpenDirectory(ctx context.Context, options DialogOptions) (string, error) {
+	if ctx == nil {
+		return "", errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if a == nil || a.native == nil {
+		return "", ErrClosed
+	}
+	if err := validateDialog(options); err != nil {
+		return "", err
+	}
+	return a.native.dialog(ctx, nil, options, 2)
+}
+
 // Error 返回错误说明，nil接收者安全返回空字符串
 // 返回: string 错误信息
 func (e *BridgeError) Error() string {
@@ -649,8 +979,8 @@ func (e *BridgeError) Error() string {
 	return e.Message
 }
 
-// Emit 向页面发送命名事件，前端通过window.guigo.on(name, listener)订阅，返回值表示已交给宿主而非已消费
-// 首屏就绪前最多缓存1024条待发事件，超限返回错误
+// Emit 非阻塞向页面事件队列投递命名事件，前端通过window.guigo.on(name, listener)订阅
+// 队列容量为1024条，UI线程按帧批合并发送，队列满返回ErrEventQueueFull，窗口关闭返回ErrClosed
 // 入参: name 非空事件名称, value 可JSON编码的数据
 // 返回: error 错误信息
 func (w *Window) Emit(name string, value any) error {
@@ -660,11 +990,35 @@ func (w *Window) Emit(name string, value any) error {
 	if name == "" {
 		return errors.New("empty event name")
 	}
-	b, err := json.Marshal(envelope{Type: "event", Name: name, Value: value})
+	item, err := encodeEventItem(name, value)
 	if err != nil {
 		return err
 	}
-	return w.native.emit(string(b))
+	return w.native.emit(item)
+}
+
+// EmitContext 带上下文背压向页面事件队列投递命名事件，队列满时阻塞等待UI线程排空
+// 仅应在后台Goroutine调用，避免阻塞UI主线程，上下文取消返回ctx.Err()，窗口关闭返回ErrClosed
+// 入参: ctx 等待上下文, name 非空事件名称, value 可JSON编码的数据
+// 返回: error 错误信息
+func (w *Window) EmitContext(ctx context.Context, name string, value any) error {
+	if ctx == nil {
+		return errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil || w.native == nil {
+		return ErrClosed
+	}
+	if name == "" {
+		return errors.New("empty event name")
+	}
+	item, err := encodeEventItem(name, value)
+	if err != nil {
+		return err
+	}
+	return w.native.emitContext(ctx, item)
 }
 
 // Close 请求关闭窗口，OnClosing和页面beforeunload可以取消此次请求
@@ -749,6 +1103,19 @@ func (w *Window) SetWindowMaterial(material WindowMaterial) error {
 	return w.native.setWindowMaterial(material)
 }
 
+// SetBackgroundColor 更新窗口纯色模式原生背景色，空值恢复默认底色，非纯色材质下仅记录配置并在切回纯色时生效
+// 入参: color CSS十六进制颜色(#RGB/#RGBA/#RRGGBB/#RRGGBBAA)或空值
+// 返回: error 颜色校验或窗口错误
+func (w *Window) SetBackgroundColor(color string) error {
+	if w == nil || w.native == nil {
+		return ErrClosed
+	}
+	if err := validateBackgroundColor(color); err != nil {
+		return err
+	}
+	return w.native.setBackgroundColor(color)
+}
+
 // SetDragRegions 替换内容标题栏的原生拖动区域，空切片清除区域，系统模式返回错误
 // 区域使用客户区逻辑像素，不随页面缩放变化，调用方负责排除交互控件并随布局更新
 // 超出客户区的部分裁剪，系统按钮及调整大小的边缘优先，不改变页面内容或注入JS接口
@@ -825,21 +1192,21 @@ func (w *Window) OpenFiles(ctx context.Context, options DialogOptions) ([]string
 
 // SaveFile 选择保存路径并提示覆盖已有文件
 // 入参: ctx 调用上下文, options 对话框选项
-// 返回: string 保存路径, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
-func (w *Window) SaveFile(ctx context.Context, options DialogOptions) (string, error) {
+// 返回: SaveResult 保存路径及选中过滤器下标, error 错误信息，用户取消返回ErrCanceled，并发调用返回ErrDialogBusy
+func (w *Window) SaveFile(ctx context.Context, options DialogOptions) (SaveResult, error) {
 	if ctx == nil {
-		return "", errors.New("nil context")
+		return SaveResult{}, errors.New("nil context")
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return SaveResult{}, err
 	}
 	if w == nil || w.native == nil {
-		return "", ErrClosed
+		return SaveResult{}, ErrClosed
 	}
 	if err := validateDialog(options); err != nil {
-		return "", err
+		return SaveResult{}, err
 	}
-	return w.native.dialog(ctx, options, 1)
+	return w.native.saveDialog(ctx, options)
 }
 
 // OpenDirectory 选择已有目录
@@ -859,4 +1226,157 @@ func (w *Window) OpenDirectory(ctx context.Context, options DialogOptions) (stri
 		return "", err
 	}
 	return w.native.dialog(ctx, options, 2)
+}
+
+// push 向有界事件队列追加单条事件并返回是否需要唤醒主线程
+// 入参: item 已编码事件字节
+// 返回: bool 是否需要投递唤醒, error 队列满或已关闭错误
+func (q *eventQueue) push(item []byte) (bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return false, ErrClosed
+	}
+	if len(q.items) >= maxPendingEvents {
+		if q.ready && !q.scheduled {
+			q.scheduled = true
+			return true, ErrEventQueueFull
+		}
+		return false, ErrEventQueueFull
+	}
+	q.items = append(q.items, item)
+	if q.ready && !q.scheduled {
+		q.scheduled = true
+		return true, nil
+	}
+	return false, nil
+}
+
+// pushOrWait 向有界事件队列追加单条事件，队满时返回空位唤醒通道与ErrEventQueueFull
+// 入参: item 已编码事件字节
+// 返回: bool 是否需要投递唤醒, <-chan struct{} 空位或关闭唤醒通道, error 队列满或已关闭错误
+func (q *eventQueue) pushOrWait(item []byte) (bool, <-chan struct{}, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return false, nil, ErrClosed
+	}
+	if len(q.items) >= maxPendingEvents {
+		if q.waiters == nil {
+			q.waiters = make(chan struct{})
+		}
+		needWake := false
+		if q.ready && !q.scheduled {
+			q.scheduled = true
+			needWake = true
+		}
+		return needWake, q.waiters, ErrEventQueueFull
+	}
+	q.items = append(q.items, item)
+	if q.ready && !q.scheduled {
+		q.scheduled = true
+		return true, nil, nil
+	}
+	return false, nil, nil
+}
+
+// notifyWaitersLocked 在持锁状态下广播唤醒所有等待队空或关闭的发送者
+func (q *eventQueue) notifyWaitersLocked() {
+	if q.waiters != nil {
+		close(q.waiters)
+		q.waiters = nil
+	}
+}
+
+// clearScheduled 在主线程唤醒投递失败时复位调度标记
+func (q *eventQueue) clearScheduled() {
+	q.mu.Lock()
+	q.scheduled = false
+	q.mu.Unlock()
+}
+
+// setReady 切换页面就绪状态并在由未就绪转为就绪时移交全部积压事件独占所有权
+// 入参: ready 页面是否已就绪
+// 返回: [][]byte 待发送事件批，仅在转为就绪且存在积压时非空
+func (q *eventQueue) setReady(ready bool) [][]byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.ready = ready
+	if !ready || q.closed || len(q.items) == 0 {
+		q.scheduled = false
+		return nil
+	}
+	q.scheduled = false
+	batch := q.items
+	q.items = q.drain[:0]
+	q.drain = nil
+	q.notifyWaitersLocked()
+	return batch
+}
+
+// markReady 标记页面就绪并更新代际，存在未调度积压事件时置位调度标记并返回true
+// 入参: generation 页面代际
+// 返回: bool 是否需要唤醒事件发送循环
+func (q *eventQueue) markReady(generation uint64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.generation = generation
+	q.ready = true
+	if q.closed || len(q.items) == 0 || q.scheduled {
+		return false
+	}
+	q.scheduled = true
+	return true
+}
+
+// drainBatchGen 移交当前全部待发事件独占所有权及所属页面代际，消费后通过recycleBatch归还复用
+// 返回: [][]byte 待发送事件批, uint64 所属页面代际
+func (q *eventQueue) drainBatchGen() ([][]byte, uint64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.scheduled = false
+	if q.closed || !q.ready || len(q.items) == 0 {
+		return nil, q.generation
+	}
+	batch := q.items
+	q.items = q.drain[:0]
+	q.drain = nil
+	gen := q.generation
+	q.notifyWaitersLocked()
+	return batch, gen
+}
+
+// drainBatch 在主线程移交当前全部待发事件独占所有权，消费后通过recycleBatch归还复用
+// 返回: [][]byte 待发送事件批
+func (q *eventQueue) drainBatch() [][]byte {
+	batch, _ := q.drainBatchGen()
+	return batch
+}
+
+// recycleBatch 清空已消费事件批引用并在队列未关闭且容量未超限时归还复用槽
+// 入参: batch 已消费完毕的事件批
+func (q *eventQueue) recycleBatch(batch [][]byte) {
+	if batch == nil {
+		return
+	}
+	q.mu.Lock()
+	clear(batch)
+	if !q.closed && q.drain == nil && cap(batch) <= maxPendingEvents {
+		q.drain = batch[:0]
+	}
+	q.mu.Unlock()
+}
+
+// close 关闭事件队列并释放所有缓存字节引用
+func (q *eventQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.ready = false
+	q.scheduled = false
+	clear(q.items)
+	q.items = nil
+	clear(q.drain)
+	q.drain = nil
+	q.notifyWaitersLocked()
+	q.mu.Unlock()
 }

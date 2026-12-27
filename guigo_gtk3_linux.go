@@ -18,12 +18,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,10 +31,11 @@ import (
 )
 
 // guigo3Script 通过本机 HTTP 和 SSE 接入共用的 GUIGo 调用桥。
-func guigo3Script(origin, token string) string {
-	return `(() => {
-	if (window !== window.top || location.origin !== ` + bridgeScriptQuoted(origin) + `) return;
-	const bridgeToken = ` + bridgeScriptQuoted(token) + `;
+func guigo3Script(origin, token string, options WindowOptions) string {
+	_, limit := resolveCallLimits(options.MaxConcurrentCalls)
+	return bridgeScript(limit, options.DirectCalls, `
+	if (window !== window.top || location.origin !== `+bridgeScriptQuoted(origin)+`) return;
+	const bridgeToken = `+bridgeScriptQuoted(token)+`;
 	const nativeFetch = window.fetch.bind(window);
 	const dropEnabled = false;
 	const reportError = error => console.error(error);
@@ -69,8 +70,7 @@ func guigo3Script(origin, token string) string {
 		}
 	};
 	addEventListener("pagehide", () => events.close(), {once:true});
-` + bridgeScriptCore + `
-})();`
+`)
 }
 
 var guigo3Active atomic.Pointer[nativeWindow]
@@ -93,12 +93,12 @@ type nativeWindow struct {
 	dialogMu       sync.Mutex
 	dialogsPending map[uint64]chan guigo3DialogResult
 	nextDialog     uint64
-	printBusy      atomic.Bool
+	printTrack     printTracker
 	peersMu        sync.Mutex
-	peers          map[chan string]struct{}
+	peers          map[chan string]context.Context
 }
 
-var guigo3AppRunning atomic.Bool
+var activeApp atomic.Pointer[nativeApp]
 
 type nativeApp struct {
 	options  AppOptions
@@ -118,12 +118,13 @@ func runApp(parent context.Context, options AppOptions) error {
 	if err := parent.Err(); err != nil {
 		return err
 	}
-	if !guigo3AppRunning.CompareAndSwap(false, true) {
-		return ErrAlreadyRunning
-	}
-	defer guigo3AppRunning.Store(false)
 	ctx, cancel := context.WithCancel(parent)
 	app := &nativeApp{options: options, ctx: ctx, cancel: cancel, requests: make(chan guigo3WindowRequest)}
+	if !activeApp.CompareAndSwap(nil, app) {
+		cancel()
+		return ErrAlreadyRunning
+	}
+	defer activeApp.Store(nil)
 	defer func() {
 		cancel()
 		if options.OnClose != nil {
@@ -141,6 +142,12 @@ func runApp(parent context.Context, options AppOptions) error {
 	case <-ctx.Done():
 	}
 	return parent.Err()
+}
+
+func (app *nativeApp) handleSystemThemeChanged() {
+	if callback := app.options.OnSystemThemeChanged; callback != nil && app.ctx.Err() == nil {
+		go callback(systemDark())
+	}
 }
 
 func (app *nativeApp) quit() error {
@@ -230,6 +237,21 @@ func (app *nativeApp) dialog(ctx context.Context, owner *nativeWindow, options D
 	return paths[0], nil
 }
 
+func (app *nativeApp) saveDialog(ctx context.Context, owner *nativeWindow, options DialogOptions) (SaveResult, error) {
+	if owner == nil {
+		owner = app.window.Load()
+	}
+	if owner == nil {
+		return SaveResult{}, ErrClosed
+	}
+	select {
+	case <-owner.ready:
+		return owner.saveDialog(ctx, options)
+	default:
+		return SaveResult{}, ErrClosed
+	}
+}
+
 func (app *nativeApp) showPrinterProperties(context.Context, *nativeWindow, string) error {
 	return ErrPrintUnsupported
 }
@@ -243,7 +265,7 @@ func (n *nativeWindow) run(parent context.Context) error {
 	defer cancel()
 	n.token = rand.Text()
 	n.pageCtx = ctx
-	n.peers = make(map[chan string]struct{})
+	n.peers = make(map[chan string]context.Context)
 	n.resetPage()
 	if options.TitleBar == TitleBarContent {
 		n.info = TitleBarInfo{Height: 36, Right: 108, Colors: options.TitleBarColors, Material: WindowSolid}
@@ -266,7 +288,9 @@ func (n *nativeWindow) run(parent context.Context) error {
 	defer server.Close()
 	url := cString(resourceAddress(n.origin, options.EntryPath))
 	defer C.free(unsafe.Pointer(url))
-	script := cString(guigo3Script(n.origin, n.token))
+	background := cString(options.BackgroundColor)
+	defer C.free(unsafe.Pointer(background))
+	script := cString(guigo3Script(n.origin, n.token, options))
 	defer C.free(unsafe.Pointer(script))
 	title := cString(options.Title)
 	defer C.free(unsafe.Pointer(title))
@@ -297,9 +321,10 @@ func (n *nativeWindow) run(parent context.Context) error {
 	code := C.guigo3Run(url, script, title, C.int(options.Width), C.int(options.Height),
 		C.int(options.MinWidth), C.int(options.MinHeight),
 		cBool(options.TitleBar == TitleBarContent), cBool(options.Maximized), cBool(options.Hidden),
-		colors, icon, C.int(len(iconData)))
+		colors, background, icon, C.int(len(iconData)))
 	runtime.KeepAlive(iconData)
 	n.closed.Store(true)
+	n.printTrack.closeAll()
 	cancel()
 	if code != 0 {
 		return fmt.Errorf("%w: GTK 3 / WebKit2GTK (%d)", ErrRuntimeUnavailable, int(code))
@@ -325,7 +350,7 @@ func (n *nativeWindow) resetPage() {
 	}
 	ctx, cancel := context.WithCancel(n.pageCtx)
 	n.pageCancel = cancel
-	n.calls.Store(newCallQueue(ctx))
+	n.calls.Store(newCallQueue(ctx, n.options.MaxConcurrentCalls, n.options.DirectCalls))
 }
 
 func titlebarCSS(colors TitleBarColors) string {
@@ -350,7 +375,7 @@ func (n *nativeWindow) handler() http.Handler {
 			n.serveEvents(w, r)
 			return
 		case "/__guigo/call":
-			n.serveBinaryCall(w, r)
+			n.serveCall(w, r)
 			return
 		case "/__guigo/message":
 			n.serveMessage(w, r)
@@ -360,38 +385,70 @@ func (n *nativeWindow) handler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		if n.options.ResourceHandler != nil {
-			resource, err := n.options.ResourceHandler(r)
-			if resource != nil && resource.Body != nil {
-				defer resource.Body.Close()
-			}
+		if n.options.FastResourceHandler != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			res, hit, err := invokeFastResourceHandler(n.options.FastResourceHandler, r.Method, n.origin+r.URL.RequestURI(), r.Header.Get("Range"), r.Header.Get("If-None-Match"))
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			if resource != nil {
-				status := resource.StatusCode
-				if status == 0 {
-					status = http.StatusOK
+			if hit && res != nil {
+				serveGTK3Resource(w, r.Method, res)
+				return
+			}
+		}
+		if n.options.ResourceHandler != nil {
+			res, err := n.options.ResourceHandler(r)
+			if err != nil {
+				if res != nil && res.Body != nil {
+					res.Body.Close()
 				}
-				if resource.Body == nil && status != http.StatusNoContent && status != http.StatusNotModified {
-					http.Error(w, "missing response body", http.StatusInternalServerError)
-					return
-				}
-				for key, values := range resource.Header {
-					for _, value := range values {
-						w.Header().Add(key, value)
-					}
-				}
-				w.WriteHeader(status)
-				if resource.Body != nil && r.Method != http.MethodHead {
-					_, _ = io.Copy(w, resource.Body)
-				}
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if res != nil {
+				serveGTK3Resource(w, r.Method, res)
 				return
 			}
 		}
 		n.options.Handler.ServeHTTP(w, r)
 	})
+}
+
+func serveGTK3Resource(w http.ResponseWriter, method string, res *Resource) {
+	defer invokeDiscard(res.onDone)
+	if res.Body != nil {
+		defer res.Body.Close()
+	}
+	status := normalizeLinuxStatus(res.StatusCode)
+	size := int64(-1)
+	parts := res.Parts
+	if res.Bytes != nil {
+		parts = [][]byte{res.Bytes}
+	}
+	if parts != nil {
+		size, _, _ = resourcePartsInfo(parts)
+	} else if res.Body == nil && statusAllowsBody(status) && method != http.MethodHead {
+		invokeDiscard(res.onFail)
+		http.Error(w, "missing response body", http.StatusInternalServerError)
+		return
+	}
+	applyLinuxHeaderSpecToMap(w.Header(), linuxHeaderSpecFromResource(res, size, !statusAllowsBody(status)))
+	w.WriteHeader(status)
+	if method == http.MethodHead || !statusAllowsBody(status) {
+		return
+	}
+	if parts == nil {
+		if _, err := io.Copy(w, res.Body); err != nil {
+			invokeDiscard(res.onFail)
+		}
+		return
+	}
+	for _, part := range parts {
+		if _, err := w.Write(part); err != nil {
+			invokeDiscard(res.onFail)
+			return
+		}
+	}
 }
 
 func (n *nativeWindow) serveEvents(w http.ResponseWriter, r *http.Request) {
@@ -406,9 +463,9 @@ func (n *nativeWindow) serveEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
-	peer := make(chan string, 64)
+	peer := make(chan string, 1024)
 	n.peersMu.Lock()
-	n.peers[peer] = struct{}{}
+	n.peers[peer] = r.Context()
 	n.peersMu.Unlock()
 	defer func() { n.peersMu.Lock(); delete(n.peers, peer); n.peersMu.Unlock() }()
 	_, _ = io.WriteString(w, ": connected\n\n")
@@ -443,6 +500,11 @@ func (n *nativeWindow) serveMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	calls := n.calls.Load()
 	switch message.Type {
+	case "notify":
+		if message.Name != "" && n.options.OnNotify != nil {
+			calls.enqueueNotify(message.Name, message.Args, n.options.OnNotify, n.options.OnError)
+		}
+		w.WriteHeader(http.StatusNoContent)
 	case "cancel":
 		calls.remove(message.ID)
 		w.WriteHeader(http.StatusNoContent)
@@ -461,7 +523,7 @@ func (n *nativeWindow) serveMessage(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		n.runCall(w, r, calls, call, nil, 0)
+		n.runCall(w, r, calls, call, 0, false, false)
 	default:
 		http.Error(w, "invalid message", http.StatusBadRequest)
 	}
@@ -475,50 +537,83 @@ func (n *nativeWindow) authorizedCall(w http.ResponseWriter, r *http.Request) bo
 	return true
 }
 
-func (n *nativeWindow) serveBinaryCall(w http.ResponseWriter, r *http.Request) {
+func (n *nativeWindow) serveCall(w http.ResponseWriter, r *http.Request) {
 	if !n.authorizedCall(w, r) {
 		return
 	}
-	size, err := strconv.ParseInt(r.Header.Get("X-Guigo-Length"), 10, 64)
-	if err != nil || size < 4 || size > maxBinaryCallSize || (r.ContentLength >= 0 && r.ContentLength != size) {
+	calls := n.calls.Load()
+	call, size, jsonBody, rawMode, status, reply := resolveCallRequest(calls, r)
+	if reply != nil {
+		if rawMode {
+			serveGTK3Resource(w, r.Method, buildCallRawResource(callOutcome{reply: *reply}))
+		} else {
+			writeGuigo3Reply(w, *reply)
+		}
+		return
+	}
+	if status != 0 {
+		w.WriteHeader(status)
+		return
+	}
+	if !jsonBody && r.ContentLength >= 0 && size != r.ContentLength {
+		calls.finish(call)
 		http.Error(w, "invalid binary size", http.StatusBadRequest)
 		return
 	}
-	calls := n.calls.Load()
-	call := calls.take(r.URL.Query().Get("id"))
-	if call == nil {
-		http.Error(w, "call closed", http.StatusGone)
-		return
-	}
-	n.runCall(w, r, calls, call, http.MaxBytesReader(w, r.Body, size), size)
+	n.runCall(w, r, calls, call, size, jsonBody, rawMode)
 }
 
-func (n *nativeWindow) runCall(w http.ResponseWriter, r *http.Request, calls *callQueue, call *pendingCall, body io.Reader, size int64) {
+func (n *nativeWindow) runCall(w http.ResponseWriter, r *http.Request, calls *callQueue, call *pendingCall, size int64, jsonBody, rawMode bool) {
 	stop := context.AfterFunc(r.Context(), func() { calls.remove(call.message.ID) })
 	defer stop()
-	reply := calls.run(call, n.options.Bindings, body, size)
-	if !writeGuigo3Reply(w, reply) {
-		calls.remove(call.message.ID)
+	var body io.Reader
+	if size != 0 {
+		body = r.Body
 	}
+	outcome := calls.runCall(call, n.options.Bindings, body, size, jsonBody, rawMode)
+	serveGTK3Resource(w, r.Method, linuxCallResponse(calls, call, outcome, rawMode))
 }
 
 func writeGuigo3Reply(w http.ResponseWriter, reply envelope) bool {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_, err := w.Write(marshalReply(reply))
-	return err == nil
+	buffer, data, ok := marshalReplyBuffer(reply)
+	defer releaseJSONBuffer(buffer)
+	_, err := w.Write(data)
+	return ok && err == nil
 }
 
-func (n *nativeWindow) emit(raw string) error {
+func (n *nativeWindow) emit(raw []byte) error {
+	return n.emitContext(nil, raw)
+}
+
+func (n *nativeWindow) emitContext(ctx context.Context, raw []byte) error {
 	if n.closed.Load() {
 		return ErrClosed
 	}
+	buffer, data := buildEventBatchBuffer([][]byte{raw})
+	message := string(data)
+	releaseJSONBuffer(buffer)
 	n.peersMu.Lock()
-	defer n.peersMu.Unlock()
-	for peer := range n.peers {
+	peers := maps.Clone(n.peers)
+	n.peersMu.Unlock()
+	for peer, client := range peers {
+		if ctx == nil {
+			select {
+			case peer <- message:
+			default:
+				return ErrEventQueueFull
+			}
+			continue
+		}
 		select {
-		case peer <- raw:
-		default:
+		case peer <- message:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-client.Done():
+			return ErrClosed
+		case <-n.pageCtx.Done():
+			return ErrClosed
 		}
 	}
 	return nil
@@ -592,6 +687,16 @@ func (n *nativeWindow) setTitleBarColors(colors TitleBarColors) error {
 	return nil
 }
 
+func (n *nativeWindow) setBackgroundColor(color string) error {
+	if n.closed.Load() {
+		return ErrClosed
+	}
+	value := cString(color)
+	defer C.free(unsafe.Pointer(value))
+	C.guigo3SetBackground(value)
+	return nil
+}
+
 func (n *nativeWindow) setWindowMaterial(material WindowMaterial) error {
 	if n.closed.Load() {
 		return ErrClosed
@@ -627,6 +732,23 @@ func (n *nativeWindow) setSize(width, height int) error {
 }
 
 func (n *nativeWindow) dialogs(ctx context.Context, options DialogOptions, mode int) ([]string, error) {
+	return n.chooseFiles(ctx, options, mode, nil)
+}
+
+func (n *nativeWindow) saveDialog(ctx context.Context, options DialogOptions) (SaveResult, error) {
+	result := SaveResult{FilterIndex: -1}
+	paths, err := n.chooseFiles(ctx, options, 1, &result.FilterIndex)
+	if err != nil {
+		return result, err
+	}
+	if len(paths) == 0 {
+		return result, ErrCanceled
+	}
+	result.Path = paths[0]
+	return result, nil
+}
+
+func (n *nativeWindow) chooseFiles(ctx context.Context, options DialogOptions, mode int, filterIndex *int) ([]string, error) {
 	if n.closed.Load() || n.pageCtx.Err() != nil {
 		return nil, ErrClosed
 	}
@@ -692,6 +814,9 @@ func (n *nativeWindow) dialogs(ctx context.Context, options DialogOptions, mode 
 		if n.pageCtx.Err() != nil {
 			return nil, ErrClosed
 		}
+		if filterIndex != nil && value.filterIndex >= 0 && value.filterIndex < len(options.Filters) {
+			*filterIndex = value.filterIndex
+		}
 		return value.paths, value.err
 	case <-ctx.Done():
 		C.guigo3DialogCancel(C.ulonglong(id))
@@ -703,8 +828,9 @@ func (n *nativeWindow) dialogs(ctx context.Context, options DialogOptions, mode 
 }
 
 type guigo3DialogResult struct {
-	paths []string
-	err   error
+	filterIndex int
+	paths       []string
+	err         error
 }
 
 func (n *nativeWindow) dialog(ctx context.Context, options DialogOptions, mode int) (string, error) {
@@ -719,12 +845,12 @@ func (n *nativeWindow) dialog(ctx context.Context, options DialogOptions, mode i
 }
 
 //export guigo3DialogFinished
-func guigo3DialogFinished(id C.ulonglong, status C.int, paths **C.char, count C.int) {
+func guigo3DialogFinished(id C.ulonglong, status C.int, paths **C.char, count, filterIndex C.int) {
 	n := guigo3Active.Load()
 	if n == nil {
 		return
 	}
-	value := guigo3DialogResult{}
+	value := guigo3DialogResult{filterIndex: int(filterIndex)}
 	if status == 1 && count > 0 && paths != nil {
 		for _, path := range unsafe.Slice(paths, int(count)) {
 			value.paths = append(value.paths, C.GoString(path))
@@ -763,7 +889,7 @@ func guigo3AllowNavigation(uri *C.char, newWindow, userGesture C.int) C.int {
 		return 0
 	}
 	raw := C.GoString(uri)
-	local := localResource(n.origin, raw)
+	local := parseOrigin(n.origin).match(raw)
 	if newWindow == 0 && local {
 		return 1
 	}

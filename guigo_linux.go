@@ -28,41 +28,69 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
 
-// 内部资源来源、外网拦截规则与页面未就绪时的待发事件上限
+// 内部资源来源、外网拦截规则与缓存标识、桌面快捷键抑制脚本、缓冲池上限、硬件加速策略与关闭检查间隔毫秒数
 const (
-	resourceOrigin          = "guigo://localhost"
-	linuxBlockExternalRules = `[{"trigger":{"url-filter":"^http://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^https://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ws://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ftp://"},"action":{"type":"block"}}]`
-	maxPendingEvents        = 1024
+	resourceOrigin             = "guigo://localhost"
+	linuxBlockExternalFilterID = "guigo-block-external"
+	linuxBlockExternalRules    = `[{"trigger":{"url-filter":"^http://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^https://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ws://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ftp://"},"action":{"type":"block"}}]`
+	linuxDesktopShortcutScript = `window.addEventListener("keydown",event=>{if(event.defaultPrevented||event.isComposing)return;const key=event.key.toLowerCase();if(key==="f5"||(event.ctrlKey||event.metaKey)&&!event.altKey&&key==="r"||event.altKey&&!event.ctrlKey&&!event.metaKey&&(key==="arrowleft"||key==="arrowright"))event.preventDefault();});`
+	linuxCloseTimeoutMS        = 1500
+	maxPooledLinuxMsgCap       = 2 << 20
+	maxPooledLinuxScriptCap    = 2 << 20
+	linuxHardwareAccelAlways   = 0
+	linuxHardwareAccelNever    = 1
+	glibTypeBoolean            = uintptr(20)
 )
 
-// Linux应用宿主全局运行状态、固定原生线程、代际标识与原生回调表
+// Linux应用宿主全局运行状态、固定原生线程、代际标识、复用缓冲池与原生回调表
 var (
-	activeApp      atomic.Pointer[nativeApp]
-	linuxRunning   atomic.Bool
-	linuxThread    sync.Once
-	linuxRuns      = make(chan linuxRun)
-	linuxAppIDs    atomic.Uint64
-	linuxWindowIDs atomic.Uint64
+	activeApp       atomic.Pointer[nativeApp]
+	linuxRunning    atomic.Bool
+	linuxThread     sync.Once
+	linuxRuns       = make(chan linuxRun)
+	linuxAppIDs     atomic.Uint64
+	linuxWindowIDs  atomic.Uint64
+	linuxSessionIDs atomic.Uint64
+	linuxMsgBufPool = sync.Pool{
+		New: func() any {
+			return &linuxByteBuffer{data: make([]byte, 0, 4096)}
+		},
+	}
+	linuxScriptBufPool = sync.Pool{
+		New: func() any {
+			return &linuxByteBuffer{data: make([]byte, 0, 4096)}
+		},
+	}
 	linuxCallbacks = struct {
 		tick, closing, closed, loaded, message, scheme, headers, policy, failed, dialog, drop, loadFailed, startup uintptr
-		titleChanged, titlePosition, dragPosition, filterSaved, dialogShutdown                                     uintptr
+		titleChanged, titlePosition, dragPosition, filterLoaded, filterSaved, dialogShutdown, responsive           uintptr
+		closeTimeout, contextMenu, bytesFree                                                                       uintptr
 	}{}
 )
 
-// linuxWebSession 保存按数据目录引用计数共享的WebKit上下文与网络会话
+// linuxWebSession 保存按数据目录引用计数共享的WebKit上下文、网络会话与外网拦截过滤器
 type linuxWebSession struct {
-	dir        string
-	webContext uintptr
-	session    uintptr
-	refs       int
+	id            uintptr
+	dir           string
+	webContext    uintptr
+	session       uintptr
+	filterStore   uintptr
+	filterCancel  uintptr
+	filter        uintptr
+	filterLoading bool
+	filterReady   bool
+	filterWaiters []*nativeWindow
+	refs          int
 }
 
 // nativeApp 保存Linux应用级事件循环宿主、托盘、对话框与多窗口路由表
@@ -72,6 +100,7 @@ type nativeApp struct {
 	appID               uintptr
 	mu                  sync.Mutex
 	queue               []linuxJob
+	drain               []linuxJob
 	source              uint32
 	closed              bool
 	quitting            bool
@@ -80,6 +109,10 @@ type nativeApp struct {
 	done                chan struct{}
 	loop                uintptr
 	gtkReady            bool
+	lastSystemDark      bool
+	systemThemeKnown    bool
+	preferDarkApplied   bool
+	preferDarkValue     bool
 	windows             map[uintptr]*nativeWindow
 	windowsByWidget     map[uintptr]*nativeWindow
 	windowsByView       map[uintptr]*nativeWindow
@@ -88,6 +121,7 @@ type nativeApp struct {
 	windowsByOverlay    map[uintptr]*nativeWindow
 	windowsByControl    map[uintptr]*nativeWindow
 	sessions            map[string]*linuxWebSession
+	sessionsByID        map[uintptr]*linuxWebSession
 	trays               map[uintptr]*linuxTray
 	dialogsPending      map[uintptr]*linuxDialog
 	dialogShutdownTimer uint32
@@ -114,12 +148,13 @@ type nativeWindow struct {
 	done                                       chan struct{}
 	sessionEntry                               *linuxWebSession
 	window, view, manager                      uintptr
-	filterStore, filterCancel                  uintptr
 	dropTarget                                 uintptr
 	captionOverlay, dragOverlay                uintptr
 	captionControls                            [2]uintptr
 	captionStyle, captionDisplay               uintptr
+	themeStyle, themeDisplay                   uintptr
 	dragHandles                                []linuxDragHandle
+	dragRegions                                []Rect
 	titleBarColors                             TitleBarColors
 	titleInfo                                  TitleBarInfo
 	titleScale                                 int32
@@ -133,7 +168,14 @@ type nativeWindow struct {
 	generation                                 uint64
 	ready, closing                             bool
 	closePending                               bool
-	pendingEvents                              []string
+	closeRequested                             bool
+	closeTimer                                 uint32
+	unresponsive                               bool
+	unresponsiveFlag                           atomic.Bool
+	processFailing                             bool
+	printTrack                                 printTracker
+	events                                     eventQueue
+	webMessages                                linuxWebMessageQueue
 	resources                                  map[uintptr]bool
 	printModalDepth                            int
 	destroyPending                             bool
@@ -141,9 +183,11 @@ type nativeWindow struct {
 	iconData                                   []byte
 	bridgeToken                                string
 	receiveToken                               string
+	receivePrefix                              string
 	startupTimer                               uint32
-	filterDone                                 bool
 	entryLoaded                                bool
+	navigating                                 bool
+	navigatingURI                              string
 	shown                                      bool
 	hidden                                     bool
 }
@@ -173,6 +217,28 @@ type linuxDragHandle struct {
 	region Rect
 }
 
+// linuxByteBuffer 保存可池化复用的Linux消息与脚本拼接字节缓冲
+type linuxByteBuffer struct {
+	data []byte
+}
+
+// linuxWebMessageItem 保存待后台工作Goroutine解码与路由的原始页面消息字节
+type linuxWebMessageItem struct {
+	buf        *linuxByteBuffer
+	generation uint64
+	calls      *callQueue
+}
+
+// linuxWebMessageQueue 管理Linux窗口FIFO页面消息缓冲队列与专属解码工作Goroutine
+type linuxWebMessageQueue struct {
+	mu      sync.Mutex
+	items   []linuxWebMessageItem
+	drain   []linuxWebMessageItem
+	notify  chan struct{}
+	closed  bool
+	started bool
+}
+
 // init 注册进程生命周期内复用的原生回调
 func init() {
 	linuxCallbacks.tick = purego.NewCallback(linuxTick)
@@ -191,8 +257,108 @@ func init() {
 	linuxCallbacks.titleChanged = purego.NewCallback(linuxTitleChanged)
 	linuxCallbacks.titlePosition = purego.NewCallback(linuxTitlePosition)
 	linuxCallbacks.dragPosition = purego.NewCallback(linuxDragPosition)
+	linuxCallbacks.filterLoaded = purego.NewCallback(linuxFilterLoaded)
 	linuxCallbacks.filterSaved = purego.NewCallback(linuxFilterSaved)
 	linuxCallbacks.dialogShutdown = purego.NewCallback(linuxDialogShutdownTimeout)
+	linuxCallbacks.responsive = purego.NewCallback(linuxResponsiveChanged)
+	linuxCallbacks.closeTimeout = purego.NewCallback(linuxCloseTimeout)
+	linuxCallbacks.contextMenu = purego.NewCallback(linuxContextMenu)
+	linuxCallbacks.bytesFree = purego.NewCallback(linuxBytesFree)
+}
+
+// acquireLinuxMsgBuffer 扫描原生零结尾字节指针并复制进池化解码缓冲
+// 入参: p 原生零结尾UTF8字节指针
+// 返回: *linuxByteBuffer 池化消息缓冲
+func acquireLinuxMsgBuffer(p *byte) *linuxByteBuffer {
+	buf := linuxMsgBufPool.Get().(*linuxByteBuffer)
+	buf.data = buf.data[:0]
+	if p == nil {
+		return buf
+	}
+	var length uintptr
+	for *(*byte)(unsafe.Add(unsafe.Pointer(p), length)) != 0 {
+		length++
+	}
+	if length > 0 {
+		buf.data = append(buf.data, unsafe.Slice(p, length)...)
+	}
+	return buf
+}
+
+// releaseLinuxMsgBuffer 将不超过容量上限的消息缓冲归还缓冲池
+// 入参: buf 池化消息缓冲
+func releaseLinuxMsgBuffer(buf *linuxByteBuffer) {
+	if buf == nil || cap(buf.data) > maxPooledLinuxMsgCap {
+		return
+	}
+	buf.data = buf.data[:0]
+	linuxMsgBufPool.Put(buf)
+}
+
+// acquireLinuxScriptBuffer 从缓冲池取出已复位的脚本拼接缓冲
+// 返回: *linuxByteBuffer 池化脚本缓冲
+func acquireLinuxScriptBuffer() *linuxByteBuffer {
+	buf := linuxScriptBufPool.Get().(*linuxByteBuffer)
+	buf.data = buf.data[:0]
+	return buf
+}
+
+// releaseLinuxScriptBuffer 将不超过容量上限的脚本缓冲归还缓冲池
+// 入参: buf 池化脚本缓冲
+func releaseLinuxScriptBuffer(buf *linuxByteBuffer) {
+	if buf == nil || cap(buf.data) > maxPooledLinuxScriptCap {
+		return
+	}
+	buf.data = buf.data[:0]
+	linuxScriptBufPool.Put(buf)
+}
+
+// linuxEnvEnabled 判断环境变量是否显式开启，非空且不为0时视为开启
+// 入参: key 环境变量名称
+// 返回: bool 是否开启
+func linuxEnvEnabled(key string) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	return v != "" && v != "0"
+}
+
+// linuxHardwareAccelPolicy 结合无GPU软件渲染环境变量计算WebKitGTK6安全硬件加速策略
+// 返回: int32 WebKitHardwareAccelerationPolicy枚举值
+func linuxHardwareAccelPolicy() int32 {
+	if linuxEnvEnabled("WEBKIT_DISABLE_COMPOSITING_MODE") || linuxEnvEnabled("LIBGL_ALWAYS_SOFTWARE") {
+		return linuxHardwareAccelNever
+	}
+	return linuxHardwareAccelAlways
+}
+
+// linuxWindowThemeCSS 生成窗口级深浅色GTK样式规则，覆盖窗口主体、头部栏、弹出菜单与悬停态
+// 入参: winClass 窗口专属CSS类名, colors 标题栏自定义配色, dark 是否深色外观
+// 返回: string GTK CSS规则文本
+func linuxWindowThemeCSS(winClass string, colors TitleBarColors, dark bool) string {
+	themeClass := "guigo-light"
+	bg, fg, inBg, inFg := "#fafafa", "#2e3436", "#f6f5f4", "#5e5c64"
+	headerBg, headerInBg, menuBg := "#ebebeb", "#f6f5f4", "#ffffff"
+	border, hoverBg := "rgba(0, 0, 0, 0.12)", "rgba(0, 0, 0, 0.08)"
+	if dark {
+		themeClass = "guigo-dark"
+		bg, fg, inBg, inFg = "#242424", "#ffffff", "#2e2e2e", "#cccccc"
+		headerBg, headerInBg, menuBg = "#303030", "#242424", "#303030"
+		border, hoverBg = "rgba(255, 255, 255, 0.12)", "rgba(255, 255, 255, 0.12)"
+	}
+	if colors != (TitleBarColors{}) {
+		bg, fg = colors.Background, colors.Foreground
+		inBg, inFg = colors.InactiveBackground, colors.InactiveForeground
+		headerBg, headerInBg, menuBg = colors.Background, colors.InactiveBackground, colors.Background
+	}
+	sel := "." + winClass + "." + themeClass
+	return fmt.Sprintf(
+		"%s { background-color: %s; color: %s; } %s:backdrop { background-color: %s; color: %s; } %s headerbar { background-color: %s; color: %s; border-bottom-color: %s; } %s headerbar:backdrop { background-color: %s; color: %s; } %s popover > contents, %s menu { background-color: %s; color: %s; border-color: %s; } %s popover modelbutton:hover, %s popover modelbutton:selected, %s menuitem:hover { background-color: %s; color: %s; }",
+		sel, bg, fg,
+		sel, inBg, inFg,
+		sel, headerBg, fg, border,
+		sel, headerInBg, inFg,
+		sel, sel, menuBg, fg, border,
+		sel, sel, sel, hoverBg, fg,
+	)
 }
 
 // supportsWindowMaterial 查询当前平台是否提供指定窗口材质
@@ -244,6 +410,7 @@ func runLinuxApp(parent context.Context, o AppOptions) (onCloseReady bool, err e
 		windowsByOverlay: make(map[uintptr]*nativeWindow),
 		windowsByControl: make(map[uintptr]*nativeWindow),
 		sessions:         make(map[string]*linuxWebSession),
+		sessionsByID:     make(map[uintptr]*linuxWebSession),
 		dialogsPending:   make(map[uintptr]*linuxDialog),
 	}
 	activeApp.Store(a)
@@ -296,14 +463,11 @@ func runLinuxApp(parent context.Context, o AppOptions) (onCloseReady bool, err e
 			glib.SourceRemove(source)
 		}
 		for _, session := range a.sessions {
-			if session.session != 0 {
-				glib.Unref(session.session)
-			}
-			if session.webContext != 0 {
-				glib.Unref(session.webContext)
-			}
+			releaseSessionNative(session)
 		}
 		a.sessions = nil
+		a.sessionsByID = nil
+		a.drain = nil
 		a.readyWG.Wait()
 		a.closeWG.Wait()
 		onCloseReady = a.onCloseReady.Load()
@@ -311,6 +475,10 @@ func runLinuxApp(parent context.Context, o AppOptions) (onCloseReady bool, err e
 	stopCancel := context.AfterFunc(a.ctx, func() { _ = a.enqueue(a.shutdown) })
 	defer stopCancel()
 	a.onCloseReady.Store(true)
+	if o.OnSystemThemeChanged != nil {
+		a.lastSystemDark = systemDark()
+		a.systemThemeKnown = true
+	}
 	if o.OnReady != nil {
 		a.readyWG.Add(1)
 		go func() {
@@ -336,69 +504,26 @@ func runLinuxApp(parent context.Context, o AppOptions) (onCloseReady bool, err e
 	return a.onCloseReady.Load(), parent.Err()
 }
 
-// ensureGTK 在固定主线程按需加载并初始化GTK4
-// 返回: error 加载或显示连接错误
-func (a *nativeApp) ensureGTK() error {
-	if a.gtkReady {
-		return nil
-	}
-	if err := loadGTK(); err != nil {
-		return err
-	}
-	if gtk.Init() == 0 {
-		return fmt.Errorf("%w: GTK could not open display", ErrRuntimeUnavailable)
-	}
-	a.gtkReady = true
-	return nil
-}
-
-// ensureWebKit 在固定主线程按需加载GTK4与WebKitGTK6
-// 入参: path 显式运行时路径
-// 返回: error 加载错误
-func (a *nativeApp) ensureWebKit(path string) error {
-	if err := a.ensureGTK(); err != nil {
-		return err
-	}
-	return loadWebKit(path)
-}
-
-// acquireSession 按数据目录共享或新建WebKit上下文与网络会话，仅在原生主线程调用
-// 入参: dir 数据目录绝对路径
-// 返回: *linuxWebSession 共享会话, error 创建错误
-func (a *nativeApp) acquireSession(dir string) (*linuxWebSession, error) {
-	if existing := a.sessions[dir]; existing != nil {
-		existing.refs++
-		return existing, nil
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
-	}
-	webContext := webkit.ContextNew()
-	session := webkit.SessionNew(filepath.Join(dir, "data"), filepath.Join(dir, "cache"))
-	if proxy := webkit.ProxyNew("http://127.0.0.1:0", 0); proxy != 0 {
-		webkit.SessionProxy(session, 2, proxy)
-		webkit.ProxyFree(proxy)
-	}
-	security := webkit.Security(webContext)
-	webkit.SecureScheme(security, "guigo")
-	webkit.CorsScheme(security, "guigo")
-	webkit.RegisterScheme(webContext, "guigo", linuxCallbacks.scheme, 0, 0)
-	entry := &linuxWebSession{dir: dir, webContext: webContext, session: session, refs: 1}
-	a.sessions[dir] = entry
-	return entry, nil
-}
-
-// releaseSession 递减共享WebKit会话引用，归零后释放原生对象
+// releaseSessionNative 释放单个共享会话持有的过滤器、取消句柄、网络会话与上下文对象
 // 入参: entry 共享会话
-func (a *nativeApp) releaseSession(entry *linuxWebSession) {
+func releaseSessionNative(entry *linuxWebSession) {
 	if entry == nil {
 		return
 	}
-	entry.refs--
-	if entry.refs > 0 {
-		return
+	entry.filterWaiters = nil
+	if entry.filterCancel != 0 {
+		glib.Cancel(entry.filterCancel)
+		glib.Unref(entry.filterCancel)
+		entry.filterCancel = 0
 	}
-	delete(a.sessions, entry.dir)
+	if entry.filterStore != 0 {
+		glib.Unref(entry.filterStore)
+		entry.filterStore = 0
+	}
+	if entry.filter != 0 {
+		webkit.FilterUnref(entry.filter)
+		entry.filter = 0
+	}
 	if entry.session != 0 {
 		glib.Unref(entry.session)
 		entry.session = 0
@@ -409,375 +534,61 @@ func (a *nativeApp) releaseSession(entry *linuxWebSession) {
 	}
 }
 
-// quit 请求退出应用主循环
-// 返回: error 投递错误
-func (a *nativeApp) quit() error {
-	return a.enqueue(a.shutdown)
-}
-
-// listWindows 返回当前活动窗口快照
-// 返回: []*Window 活动窗口列表
-func (a *nativeApp) listWindows() []*Window {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.closed || len(a.windows) == 0 {
-		return nil
-	}
-	result := make([]*Window, 0, len(a.windows))
-	for _, w := range a.windows {
-		if w.delivered.Load() && !w.isClosed() {
-			result = append(result, w.handle)
-		}
-	}
-	return result
-}
-
-// newWindow 在固定原生线程创建新的GTK与WebKitGTK窗口并返回句柄
-// 入参: ctx 创建上下文, o 窗口选项
-// 返回: *Window 窗口句柄, error 创建错误
-func (a *nativeApp) newWindow(ctx context.Context, o WindowOptions) (*Window, error) {
-	dir, err := resolveUserDataDir(o.UserDataDir, a.options.UserDataDir, a.options.AppID)
-	if err != nil {
-		return nil, err
-	}
-	libraryPath := o.LibraryPath
-	if libraryPath == "" {
-		libraryPath = a.options.LibraryPath
-	}
-	var iconBytes []byte
-	if len(o.Icon) != 0 || o.IconPath != "" {
-		iconBytes, err = iconData(o.Icon, o.IconPath)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		iconBytes = a.iconData
-	}
-	o.UserDataDir = dir
-	o.LibraryPath = libraryPath
-	type windowResult struct {
-		win *Window
-		err error
-	}
-	done := make(chan windowResult, 1)
-	var state atomic.Int32
-	if err = a.enqueueCleanup(func() {
-		if state.Load() != 0 {
-			return
-		}
-		fail := func(err error) {
-			state.CompareAndSwap(0, 2)
-			done <- windowResult{err: err}
-		}
-		if a.closed || a.quitting {
-			fail(ErrClosed)
-			return
-		}
-		if err := ctx.Err(); err != nil {
-			fail(err)
-			return
-		}
-		if err := a.ensureWebKit(o.LibraryPath); err != nil {
-			fail(err)
-			return
-		}
-		sessionEntry, err := a.acquireSession(dir)
-		if err != nil {
-			fail(err)
-			return
-		}
-		n := &nativeWindow{
-			app:            a,
-			options:        o,
-			windowID:       uintptr(linuxWindowIDs.Add(1)),
-			titleBarColors: o.TitleBarColors,
-			bridgeToken:    rand.Text(),
-			receiveToken:   rand.Text(),
-			done:           make(chan struct{}),
-			resources:      make(map[uintptr]bool),
-			sessionEntry:   sessionEntry,
-			iconData:       iconBytes,
-			hidden:         o.Hidden,
-		}
-		n.handle = &Window{native: n}
-		n.ctx, n.cancel = context.WithCancel(a.ctx)
-		if err := n.setup(dir); err != nil {
-			n.destroy()
-			fail(err)
-			return
-		}
-		if a.closed || a.quitting {
-			n.destroy()
-			fail(ErrClosed)
-			return
-		}
-		if err := ctx.Err(); err != nil {
-			n.destroy()
-			fail(err)
-			return
-		}
-		if !state.CompareAndSwap(0, 1) {
-			n.destroy()
-			return
-		}
-		n.delivered.Store(true)
-		n.startTitleCallbacks()
-		n.maybeLoadEntry()
-		done <- windowResult{win: n.handle}
-	}, func() {
-		if state.CompareAndSwap(0, 2) {
-			done <- windowResult{err: ErrClosed}
-		}
-	}); err != nil {
-		return nil, err
-	}
-	select {
-	case res := <-done:
-		return res.win, res.err
-	case <-ctx.Done():
-		if state.CompareAndSwap(0, 2) {
-			return nil, ctx.Err()
-		}
-		select {
-		case res := <-done:
-			return res.win, res.err
-		case <-a.done:
-			return nil, ErrClosed
-		}
-	case <-a.done:
-		if state.CompareAndSwap(0, 2) {
-			return nil, ErrClosed
-		}
-		select {
-		case res := <-done:
-			return res.win, res.err
-		default:
-			return nil, ErrClosed
-		}
-	}
-}
-
-// setup 在固定原生线程构建GTK窗口、WebKit视图、外网拦截及事件路由
-// 入参: dir 数据目录绝对路径
-// 返回: error 创建错误
-func (n *nativeWindow) setup(dir string) error {
-	a := n.app
-	n.manager = webkit.ManagerNew()
-	glib.Connect(n.manager, "script-message-received::guigo", linuxCallbacks.message, 0, 0, 0)
-	if webkit.RegisterMessage(n.manager, "guigo", 0) == 0 {
-		return errors.New("register script message handler")
-	}
-	script := webkit.ScriptNew(linuxBridgeScript(n.bridgeToken, n.receiveToken), 1, 0, 0, 0)
-	webkit.AddScript(n.manager, script)
-	webkit.ScriptUnref(script)
-	n.filterStore = webkit.FilterStoreNew(filepath.Join(dir, "filters"))
-	if n.filterStore != 0 {
-		rules := []byte(linuxBlockExternalRules)
-		bytesObj := glib.BytesNew(unsafe.Pointer(&rules[0]), uintptr(len(rules)))
-		runtime.KeepAlive(rules)
-		if bytesObj != 0 {
-			n.filterCancel = glib.CancelNew()
-			webkit.FilterSave(n.filterStore, "guigo-block-external", bytesObj, n.filterCancel, linuxCallbacks.filterSaved, n.windowID)
-			glib.BytesUnref(bytesObj)
-		} else {
-			n.filterDone = true
-		}
-	} else {
-		n.filterDone = true
-	}
-	n.view = n.newView()
-	if n.view == 0 {
-		return errors.New("create WebKitGTK view")
-	}
-	glib.Sink(n.view)
-	n.window = gtk.WindowNew()
-	glib.Ref(n.window)
-	gtk.Title(n.window, n.options.Title)
-	gtk.Size(n.window, int32(n.options.Width), int32(n.options.Height))
-	gtk.Minimum(n.view, int32(n.options.MinWidth), int32(n.options.MinHeight))
-	gtk.Resizable(n.window, linuxBool(!n.options.FixedSize))
-	a.mu.Lock()
-	a.windows[n.windowID] = n
-	a.mu.Unlock()
-	a.windowsByWidget[n.window] = n
-	a.windowsByView[n.view] = n
-	a.windowsByManager[n.manager] = n
-	n.initTitleBar()
-	if len(n.iconData) != 0 {
-		var err error
-		n.iconDir, err = linuxIconDirectory()
-		if err != nil {
-			return err
-		}
-		iconName := filepath.Base(n.iconDir)
-		if err = os.WriteFile(filepath.Join(n.iconDir, iconName+".png"), n.iconData, 0600); err != nil {
-			return err
-		}
-		gtk.IconPath(gtk.IconTheme(gtk.Display(n.window)), n.iconDir)
-		gtk.IconName(n.window, iconName)
-	}
-	glib.Connect(n.window, "close-request", linuxCallbacks.closing, 0, 0, 0)
-	glib.Connect(n.view, "close", linuxCallbacks.closed, 0, 0, 0)
-	glib.Connect(n.view, "load-changed", linuxCallbacks.loaded, 0, 0, 0)
-	glib.Connect(n.view, "load-failed", linuxCallbacks.loadFailed, 0, 0, 0)
-	glib.Connect(n.view, "decide-policy", linuxCallbacks.policy, 0, 0, 0)
-	glib.Connect(n.view, "web-process-terminated", linuxCallbacks.failed, 0, 0, 0)
-	if n.options.OnDrop != nil {
-		target := gtk.DropNew(gtk.DropType(), 1)
-		n.dropTarget = target
-		a.windowsByDrop[target] = n
-		gtk.ControllerPhase(target, 1)
-		glib.Connect(target, "drop", linuxCallbacks.drop, 0, 0, 0)
-		gtk.AddController(n.view, target)
-	}
-	n.newPage()
-	return nil
-}
-
-// destroy 在固定原生线程释放单个窗口及其GTK与WebKit资源，不影响应用和其他窗口
-func (n *nativeWindow) destroy() {
-	n.mu.Lock()
-	first := !n.closed
-	n.closed = true
-	n.mu.Unlock()
-	a := n.app
-	if first {
-		linuxPrintOperations.Range(func(key, value any) bool {
-			if value.(*linuxPrintOperation).owner == n {
-				linuxEndPrint(key.(uintptr), ErrClosed)
-			}
-			return true
-		})
-		if n.startupTimer != 0 {
-			glib.SourceRemove(n.startupTimer)
-			n.startupTimer = 0
-		}
-		if n.filterCancel != 0 {
-			glib.Cancel(n.filterCancel)
-		}
-		n.cancel()
-		if n.pageCancel != nil {
-			n.pageCancel()
-		}
-		close(n.done)
-		for _, d := range a.dialogsPending {
-			if d.owner == n {
-				glib.Cancel(d.cancel)
-			}
-		}
-		for request := range n.resources {
-			n.finishResponse(request, 499, nil)
-		}
-	}
-	if n.printModalDepth > 0 {
-		n.destroyPending = true
+// linuxFilterLoaded 安装从缓存加载的会话级外网拦截过滤器，未命中时回退编译保存
+// 入参: store 过滤器存储对象, result 异步结果, data 会话标识
+func linuxFilterLoaded(store, result, data uintptr) {
+	a := activeApp.Load()
+	if a == nil {
 		return
 	}
-	if n.window != 0 || n.view != 0 || n.manager != 0 || n.sessionEntry != nil {
-		a.mu.Lock()
-		delete(a.windows, n.windowID)
-		a.mu.Unlock()
-		if n.window != 0 {
-			delete(a.windowsByWidget, n.window)
-		}
-		if n.view != 0 {
-			delete(a.windowsByView, n.view)
-		}
-		if n.manager != 0 {
-			delete(a.windowsByManager, n.manager)
-		}
-		if n.dropTarget != 0 {
-			delete(a.windowsByDrop, n.dropTarget)
-			n.dropTarget = 0
-		}
-		if n.captionOverlay != 0 {
-			delete(a.windowsByOverlay, n.captionOverlay)
-			n.captionOverlay = 0
-		}
-		if n.dragOverlay != 0 {
-			delete(a.windowsByOverlay, n.dragOverlay)
-			n.dragOverlay = 0
-		}
-		for i, controls := range n.captionControls {
-			if controls != 0 {
-				delete(a.windowsByControl, controls)
-				n.captionControls[i] = 0
-			}
-		}
-		n.freeTitleBarColors()
-		if n.window != 0 {
-			gtk.Destroy(n.window)
-			glib.Unref(n.window)
-			n.window = 0
-		}
-		if n.view != 0 {
-			glib.Unref(n.view)
-			n.view = 0
-		}
-		if n.filterCancel != 0 {
-			glib.Unref(n.filterCancel)
-			n.filterCancel = 0
-		}
-		if n.filterStore != 0 {
-			glib.Unref(n.filterStore)
-			n.filterStore = 0
-		}
-		if n.manager != 0 {
-			glib.Unref(n.manager)
-			n.manager = 0
-		}
-		if n.iconDir != "" {
-			_ = os.RemoveAll(n.iconDir)
-			n.iconDir = ""
-		}
-		sessionEntry := n.sessionEntry
-		n.sessionEntry = nil
-		a.releaseSession(sessionEntry)
-		if n.delivered.Load() && !n.onCloseSent && n.options.OnClose != nil {
-			n.onCloseSent = true
-			onClose := n.options.OnClose
-			a.closeWG.Add(1)
-			go func() {
-				defer a.closeWG.Done()
-				n.titleBarWG.Wait()
-				defer func() {
-					if v := recover(); v != nil {
-						n.reportError(fmt.Errorf("OnClose panic: %v", v))
-					}
-				}()
-				onClose()
-			}()
-		}
+	s := a.sessionsByID[data]
+	if s == nil || s.filterStore != store {
+		return
 	}
+	var nativeErr *linuxError
+	filter := webkit.FilterLoadFinish(store, result, &nativeErr)
+	if filter != 0 {
+		s.finishFilter(filter, nil)
+		return
+	}
+	canceled := false
+	if nativeErr != nil {
+		canceled = nativeErr.Domain == glib.IOErrorQuark() && nativeErr.Code == 19
+		glib.ErrorFree(nativeErr)
+	}
+	if canceled || s.refs <= 0 {
+		s.finishFilter(0, nil)
+		return
+	}
+	s.saveExternalFilter()
 }
 
-// linuxFilterSaved 安装编译完成的外网拦截过滤器并推进首次页面加载
-// 入参: store 过滤器存储对象, result 异步结果, data 窗口代际标识
+// linuxFilterSaved 安装编译完成的会话级外网拦截过滤器并推进所有等待窗口的首次加载
+// 入参: store 过滤器存储对象, result 异步结果, data 会话标识
 func linuxFilterSaved(store, result, data uintptr) {
 	a := activeApp.Load()
 	if a == nil {
 		return
 	}
-	n := a.windows[data]
-	if n == nil || n.filterStore != store {
+	s := a.sessionsByID[data]
+	if s == nil || s.filterStore != store {
 		return
 	}
 	var nativeErr *linuxError
 	filter := webkit.FilterSaveFinish(store, result, &nativeErr)
 	if filter != 0 {
-		if !n.isClosed() {
-			webkit.AddFilter(n.manager, filter)
-		}
-		webkit.FilterUnref(filter)
-	} else if nativeErr != nil {
+		s.finishFilter(filter, nil)
+		return
+	}
+	var err error
+	if nativeErr != nil {
 		canceled := nativeErr.Domain == glib.IOErrorQuark() && nativeErr.Code == 19
-		err := nativeError(nativeErr)
-		if !canceled && !n.isClosed() {
-			n.reportError(err)
+		parsed := nativeError(nativeErr)
+		if !canceled {
+			err = parsed
 		}
 	}
-	n.filterDone = true
-	n.maybeLoadEntry()
+	s.finishFilter(0, err)
 }
 
 // linuxDialogShutdownTimeout 在XDG门户不响应取消时强制结束残余对话框并退出主循环
@@ -796,16 +607,6 @@ func linuxDialogShutdownTimeout(data uintptr) uintptr {
 		glib.LoopQuit(a.loop)
 	}
 	return 0
-}
-
-// maybeLoadEntry 在外网拦截规则就绪后启动首次页面加载
-func (n *nativeWindow) maybeLoadEntry() {
-	if n.isClosed() || n.entryLoaded || !n.filterDone {
-		return
-	}
-	n.entryLoaded = true
-	n.startupTimer = glib.Timeout(0, 30000, linuxCallbacks.startup, n.windowID, 0)
-	webkit.Load(n.view, resourceURL(n.options.EntryPath))
 }
 
 // linuxIconDirectory 创建仅用于图标的私有临时目录
@@ -848,6 +649,8 @@ func linuxLoadFailed(view uintptr, event int32, uri *byte, nativeErr *linuxError
 		}
 		message = nativeString(nativeErr.Message)
 	}
+	n.navigating = false
+	n.navigatingURI = ""
 	err := fmt.Errorf("load %s: %s", nativeString(uri), message)
 	n.reportError(err)
 	if !n.shown {
@@ -873,27 +676,27 @@ func linuxStartupTimeout(data uintptr) uintptr {
 	return 0
 }
 
-// linuxBridgeScript 适配WebKit消息入口、双向凭据校验与公共桥接协议
-// 入参: bridgeToken 顶层页面向宿主发送消息的随机凭据, receiveToken 宿主向页面投递消息的随机凭据
+// linuxBridgeScript 适配WebKit消息入口、双向凭据校验、动态挂起上限、直通白名单与公共桥接协议
+// 入参: bridgeToken 顶层页面向宿主发送消息的随机凭据, receiveToken 宿主向页面投递消息的随机凭据, maxPending 挂起调用上限, directCalls 享有独立待处理余量的直通调用名
 // 返回: string 文档初始化脚本
-func linuxBridgeScript(bridgeToken, receiveToken string) string {
+func linuxBridgeScript(bridgeToken, receiveToken string, maxPending int, directCalls []string) string {
 	encodedBridge := bridgeScriptQuoted(bridgeToken)
 	encodedReceive := bridgeScriptQuoted(receiveToken)
-	return strings.Join([]string{
-		`(() => {`,
+	return bridgeScript(maxPending, directCalls,
 		`if (location.protocol !== "guigo:" || location.host !== "localhost" || window !== window.top) return;`,
-		`const bridgeToken = ` + encodedBridge + `;`,
-		`const receiveToken = ` + encodedReceive + `;`,
+		`const bridgeToken = `+encodedBridge+`;`,
+		`const receiveToken = `+encodedReceive+`;`,
 		`const dropEnabled = false;`,
 		`const nativeFetch = window.fetch.bind(window);`,
 		`window.fetch = async (input, options) => {`,
 		`const url = new URL(input instanceof Request ? input.url : input, location.href);`,
 		`if (url.protocol === "guigo:" && url.host === "localhost") {`,
+		`const method = String(options?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();`,
 		`if (options?.body instanceof Blob) {`,
 		`const headers = new Headers(options.headers ?? (input instanceof Request ? input.headers : undefined));`,
 		`if (options.body.type && !headers.has("Content-Type")) headers.set("Content-Type", options.body.type);`,
 		`options = {...options, headers, body:await options.body.arrayBuffer()};`,
-		`} else if (input instanceof Request && options?.body === undefined && input.method !== "GET" && input.method !== "HEAD") {`,
+		`} else if (input instanceof Request && options?.body === undefined && method !== "GET" && method !== "HEAD") {`,
 		`const body = await input.clone().arrayBuffer();`,
 		`if (body.byteLength) options = {...options, body};`,
 		`}`,
@@ -913,12 +716,10 @@ func linuxBridgeScript(bridgeToken, receiveToken string) string {
 		`configurable: false,`,
 		`enumerable: false`,
 		`});`,
-		bridgeScriptCore,
-		`})();`,
-	}, "\n")
+	)
 }
 
-// linuxTick 处理应用主线程跨线程队列及上下文取消
+// linuxTick 使用双缓冲切片与单批条数时间预算平滑排空主线程队列，超出预算后重投空闲源
 // 入参: data 应用代际标识
 // 返回: uintptr 是否继续计时
 func linuxTick(data uintptr) uintptr {
@@ -927,14 +728,67 @@ func linuxTick(data uintptr) uintptr {
 		return 0
 	}
 	a.mu.Lock()
-	work := a.queue
-	a.queue = nil
+	var work []linuxJob
+	if len(a.queue) > 0 {
+		if len(a.queue) <= maxQueuedDrainBatch {
+			work = a.queue
+			a.queue = a.drain[:0]
+			a.drain = nil
+		} else {
+			work = append(a.drain[:0], a.queue[:maxQueuedDrainBatch]...)
+			a.drain = nil
+			remain := copy(a.queue, a.queue[maxQueuedDrainBatch:])
+			clear(a.queue[remain:])
+			a.queue = a.queue[:remain]
+		}
+	}
 	a.source = 0
 	a.mu.Unlock()
-	for _, job := range work {
+	deadline := time.Now().Add(maxQueuedDrainTime)
+	executed := 0
+	for i := range work {
+		if i > 0 && time.Now().After(deadline) {
+			break
+		}
+		job := work[i]
 		if !a.isClosed() {
 			job.run()
 		} else if job.discard != nil {
+			job.discard()
+		}
+		executed = i + 1
+	}
+	var drop []linuxJob
+	a.mu.Lock()
+	if executed < len(work) {
+		leftover := work[executed:]
+		if a.closed {
+			drop = append(drop, leftover...)
+		} else {
+			existing := len(a.queue)
+			total := len(leftover) + existing
+			if cap(a.queue) < total {
+				merged := make([]linuxJob, total)
+				copy(merged, leftover)
+				copy(merged[len(leftover):], a.queue)
+				a.queue = merged
+			} else {
+				a.queue = a.queue[:total]
+				copy(a.queue[len(leftover):], a.queue[:existing])
+				copy(a.queue, leftover)
+			}
+		}
+	}
+	clear(work)
+	if a.drain == nil && cap(work) <= 1024 {
+		a.drain = work[:0]
+	}
+	if !a.closed && len(a.queue) > 0 && a.source == 0 {
+		a.source = glib.Idle(0, linuxCallbacks.tick, a.appID, 0)
+	}
+	a.mu.Unlock()
+	for _, job := range drop {
+		if job.discard != nil {
 			job.discard()
 		}
 	}
@@ -955,10 +809,20 @@ func linuxLoadedPage(view uintptr, event int32, data uintptr) {
 	if n == nil || n.isClosed() {
 		return
 	}
-	if event == 2 {
+	n.setUnresponsive(false)
+	switch event {
+	case 0, 1:
+		n.navigating = true
+		if uri := stripFragment(webkit.URI(n.view)); uri != "" {
+			n.navigatingURI = uri
+		}
+	case 2:
+		n.navigating = false
+		n.navigatingURI = ""
 		n.newPage()
-	}
-	if event == 3 {
+	case 3:
+		n.navigating = false
+		n.navigatingURI = ""
 		if !n.shown && n.ctx.Err() == nil {
 			n.shown = true
 			if n.startupTimer != 0 {
@@ -973,15 +837,14 @@ func linuxLoadedPage(view uintptr, event int32, data uintptr) {
 			}
 		}
 		n.ready = true
-		events := n.pendingEvents
-		n.pendingEvents = nil
-		for _, raw := range events {
-			n.evaluate(raw)
+		if batch := n.events.setReady(true); len(batch) > 0 {
+			n.evaluateEventBatch(batch)
+			n.events.recycleBatch(batch)
 		}
 	}
 }
 
-// linuxMessage 解析页面消息并启动异步调用
+// linuxMessage 在GTK主线程快速拷贝原始消息至池化缓冲并交给后台FIFO工作Goroutine解码与路由
 // 入参: manager 内容管理器, value JavaScript值, data 用户数据
 func linuxMessage(manager, value, data uintptr) {
 	a := activeApp.Load()
@@ -992,55 +855,14 @@ func linuxMessage(manager, value, data uintptr) {
 	if n == nil || n.isClosed() || !localURL(webkit.URI(n.view)) {
 		return
 	}
-	p := webkit.JSText(value)
-	raw := nativeString(p)
-	glib.Free(unsafe.Pointer(p))
-	var received struct {
-		envelope
-		Token string `json:"token"`
-	}
-	if err := json.Unmarshal([]byte(raw), &received); err != nil {
-		n.reportError(err)
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(received.Token), []byte(n.bridgeToken)) != 1 {
-		return
-	}
-	message := received.envelope
 	calls := n.calls
 	if calls == nil {
 		return
 	}
-	switch message.Type {
-	case "cancel":
-		calls.remove(message.ID)
-	case "accept":
-		calls.accept(message.ID)
-	case "call":
-		call, err := calls.add(message)
-		if err != nil {
-			n.evaluate(string(marshalReply(envelope{Type: "reply", ID: message.ID, Error: err.Error()})))
-			return
-		}
-		if message.Binary {
-			n.evaluate(string(marshalReply(envelope{Type: "upload", ID: message.ID})))
-			return
-		}
-		generation := n.generation
-		go func() {
-			reply := calls.run(call, n.options.Bindings, nil, 0)
-			encoded := string(marshalReply(reply))
-			if err := n.enqueue(func() {
-				if !n.isClosed() && generation == n.generation && n.pageCtx.Err() == nil {
-					n.evaluate(encoded)
-				} else {
-					calls.remove(message.ID)
-				}
-			}); err != nil {
-				calls.remove(message.ID)
-			}
-		}()
-	}
+	p := webkit.JSText(value)
+	buf := acquireLinuxMsgBuffer(p)
+	glib.Free(unsafe.Pointer(p))
+	n.webMessages.push(linuxWebMessageItem{buf: buf, generation: n.generation, calls: calls}, n.handleWebMessage)
 }
 
 // linuxClosing 截获用户关闭请求
@@ -1055,14 +877,54 @@ func linuxClosing(window, data uintptr) uintptr {
 	return 1
 }
 
-// linuxClosed 完成WebKit允许的单窗关闭请求
+// linuxClosed 完成WebKit允许的单窗关闭请求并取消超时兜底定时器
 // 入参: view 浏览器对象, data 用户数据
 func linuxClosed(view, data uintptr) {
 	if a := activeApp.Load(); a != nil {
 		if n := a.windowsByView[view]; n != nil {
+			n.clearCloseTimer()
+			n.closeRequested = false
 			n.destroy()
 		}
 	}
+}
+
+// linuxResponsiveChanged 同步WebKit渲染进程响应状态，若正在等待关闭且失去响应则立即销毁窗口
+// 入参: view 浏览器对象, property 属性定义, data 用户数据
+func linuxResponsiveChanged(view, property, data uintptr) {
+	a := activeApp.Load()
+	if a == nil {
+		return
+	}
+	n := a.windowsByView[view]
+	if n == nil || n.isClosed() || webkit.Responsive == nil {
+		return
+	}
+	n.setUnresponsive(webkit.Responsive(view) == 0)
+	if n.unresponsive && n.closeRequested {
+		n.clearCloseTimer()
+		n.closeRequested = false
+		n.destroy()
+	}
+}
+
+// linuxCloseTimeout 在TryClose超时后检查渲染进程响应状态，仅确认无响应时销毁，否则安全复位关闭请求标记
+// 入参: data 窗口代际标识
+// 返回: uintptr 是否继续计时
+func linuxCloseTimeout(data uintptr) uintptr {
+	a := activeApp.Load()
+	if a == nil {
+		return 0
+	}
+	if n := a.windows[data]; n != nil && !n.isClosed() && n.closeRequested {
+		n.closeTimer = 0
+		n.closeRequested = false
+		if n.unresponsive || n.view == 0 || (webkit.Responsive != nil && webkit.Responsive(n.view) == 0) {
+			n.setUnresponsive(true)
+			n.destroy()
+		}
+	}
+	return 0
 }
 
 // linuxTitleChanged 跟踪对应窗口及原生按钮布局变化
@@ -1164,6 +1026,7 @@ func linuxPolicy(view, decision uintptr, kind int32, data uintptr) uintptr {
 	action := webkit.NavigationAction(decision)
 	uri := webkit.NavigationURI(webkit.ActionRequest(action))
 	if kind == 0 && localURL(uri) {
+		n.navigatingURI = stripFragment(uri)
 		return 0
 	}
 	webkit.PolicyIgnore(decision)
@@ -1181,15 +1044,78 @@ func linuxPolicy(view, decision uintptr, kind int32, data uintptr) uintptr {
 	return 1
 }
 
-// linuxProcessFailed 报告浏览器进程异常并关闭对应窗口
+// linuxProcessFailed 报告浏览器进程异常，在销毁窗口前先通知OnProcessFailed避免无声闪退
 // 入参: view 浏览器对象, reason 退出原因, data 用户数据
 func linuxProcessFailed(view uintptr, reason int32, data uintptr) {
 	if a := activeApp.Load(); a != nil {
 		if n := a.windowsByView[view]; n != nil {
-			err := fmt.Errorf("WebKit web process terminated: %d", reason)
-			n.reportError(err)
-			n.destroy()
+			n.handleProcessFailed(fmt.Errorf("WebKit web process terminated: %d", reason))
 		}
+	}
+}
+
+// linuxContextMenu 过滤WebKitGTK右键菜单，非编辑与非选区直接拦截，编辑区仅留纯文本操作项
+// 入参: view 浏览器对象, menu 原生右键菜单, hitTest 命中测试结果, data 用户数据
+// 返回: uintptr 非零表示阻止弹出默认菜单
+func linuxContextMenu(view, menu, hitTest, data uintptr) uintptr {
+	a := activeApp.Load()
+	if a == nil {
+		return 0
+	}
+	n := a.windowsByView[view]
+	if n == nil || n.options.DevTools {
+		return 0
+	}
+	if menu == 0 || hitTest == 0 {
+		return 1
+	}
+	editable := webkit.HitEditable(hitTest) != 0
+	selection := webkit.HitSelection(hitTest) != 0
+	if !editable && !selection {
+		return 1
+	}
+	count := webkit.MenuCount(menu)
+	if count == 0 {
+		return 1
+	}
+	items := make([]uintptr, count)
+	entries := make([]contextMenuEntry, count)
+	for i := uint32(0); i < count; i++ {
+		item := webkit.MenuItemAt(menu, i)
+		items[i] = item
+		if item == 0 {
+			continue
+		}
+		if webkit.MenuItemSeparator(item) != 0 {
+			entries[i].separator = true
+		} else {
+			entries[i].keep = allowLinuxContextMenuAction(webkit.MenuItemAction(item), editable)
+		}
+	}
+	keep, commands := contextMenuRetention(entries)
+	if commands == 0 {
+		return 1
+	}
+	for i := int(count) - 1; i >= 0; i-- {
+		if !keep[i] && items[i] != 0 {
+			webkit.MenuRemove(menu, items[i])
+		}
+	}
+	return 0
+}
+
+// allowLinuxContextMenuAction 判断WebKitGTK右键动作是否属于允许保留的编辑命令
+// 入参: action WebKitContextMenuAction枚举值, editable 目标是否可编辑
+// 返回: bool 是否允许保留
+func allowLinuxContextMenuAction(action int32, editable bool) bool {
+	if !editable {
+		return action == 14
+	}
+	switch action {
+	case 14, 15, 16, 17, 18, 19, 20, 44, 45:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1233,19 +1159,229 @@ func linuxDrop(target, value uintptr, x, y float64, data uintptr) uintptr {
 	return 1
 }
 
-// newView 使用固定参数属性接口创建浏览器对象
-// 返回: uintptr 浏览器对象
-func (n *nativeWindow) newView() uintptr {
-	names := [][]byte{[]byte("web-context\x00"), []byte("network-session\x00"), []byte("user-content-manager\x00")}
-	pointers := [3]*byte{&names[0][0], &names[1][0], &names[2][0]}
-	objects := [3]uintptr{n.sessionEntry.webContext, n.sessionEntry.session, n.manager}
-	var values [3]nativeValue
-	for i := range values {
-		glib.ValueInit(&values[i], 80)
-		glib.ValueObject(&values[i], objects[i])
-		defer glib.ValueUnset(&values[i])
+// ensureGTK 在固定主线程按需加载并初始化GTK4
+// 返回: error 加载或显示连接错误
+func (a *nativeApp) ensureGTK() error {
+	if a.gtkReady {
+		return nil
 	}
-	return glib.ObjectNew(webkit.ViewType(), 3, &pointers[0], &values[0])
+	if err := loadGTK(); err != nil {
+		return err
+	}
+	if gtk.Init() == 0 {
+		return fmt.Errorf("%w: GTK could not open display", ErrRuntimeUnavailable)
+	}
+	a.gtkReady = true
+	a.syncGTKPreferDark(systemDark())
+	return nil
+}
+
+// ensureWebKit 在固定主线程按需加载GTK4与WebKitGTK6
+// 入参: path 显式运行时路径
+// 返回: error 加载错误
+func (a *nativeApp) ensureWebKit(path string) error {
+	if err := a.ensureGTK(); err != nil {
+		return err
+	}
+	return loadWebKit(path)
+}
+
+// acquireSession 按数据目录共享或新建WebKit上下文与网络会话，仅在原生主线程调用
+// 入参: dir 数据目录绝对路径
+// 返回: *linuxWebSession 共享会话, error 创建错误
+func (a *nativeApp) acquireSession(dir string) (*linuxWebSession, error) {
+	if existing := a.sessions[dir]; existing != nil {
+		existing.refs++
+		return existing, nil
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	webContext := webkit.ContextNew()
+	if webkit.SetCacheModel != nil {
+		webkit.SetCacheModel(webContext, 2)
+	}
+	session := webkit.SessionNew(filepath.Join(dir, "data"), filepath.Join(dir, "cache"))
+	if proxy := webkit.ProxyNew("http://127.0.0.1:0", 0); proxy != 0 {
+		webkit.SessionProxy(session, 2, proxy)
+		webkit.ProxyFree(proxy)
+	}
+	security := webkit.Security(webContext)
+	webkit.SecureScheme(security, "guigo")
+	webkit.CorsScheme(security, "guigo")
+	webkit.RegisterScheme(webContext, "guigo", linuxCallbacks.scheme, 0, 0)
+	entry := &linuxWebSession{id: uintptr(linuxSessionIDs.Add(1)), dir: dir, webContext: webContext, session: session, refs: 1}
+	a.sessions[dir] = entry
+	if a.sessionsByID == nil {
+		a.sessionsByID = make(map[uintptr]*linuxWebSession)
+	}
+	a.sessionsByID[entry.id] = entry
+	return entry, nil
+}
+
+// releaseSession 递减共享WebKit会话引用，归零后释放原生对象与共享过滤器
+// 入参: entry 共享会话
+func (a *nativeApp) releaseSession(entry *linuxWebSession) {
+	if entry == nil {
+		return
+	}
+	entry.refs--
+	if entry.refs > 0 {
+		return
+	}
+	delete(a.sessions, entry.dir)
+	delete(a.sessionsByID, entry.id)
+	releaseSessionNative(entry)
+}
+
+// quit 请求退出应用主循环
+// 返回: error 投递错误
+func (a *nativeApp) quit() error {
+	return a.enqueue(a.shutdown)
+}
+
+// listWindows 返回当前活动窗口快照
+// 返回: []*Window 活动窗口列表
+func (a *nativeApp) listWindows() []*Window {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || len(a.windows) == 0 {
+		return nil
+	}
+	result := make([]*Window, 0, len(a.windows))
+	for _, w := range a.windows {
+		if w.delivered.Load() && !w.isClosed() {
+			result = append(result, w.handle)
+		}
+	}
+	return result
+}
+
+// newWindow 在固定原生线程创建新的GTK与WebKitGTK窗口并返回句柄
+// 入参: ctx 创建上下文, o 窗口选项
+// 返回: *Window 窗口句柄, error 创建错误
+func (a *nativeApp) newWindow(ctx context.Context, o WindowOptions) (*Window, error) {
+	dir, err := resolveUserDataDir(o.UserDataDir, a.options.UserDataDir, a.options.AppID)
+	if err != nil {
+		return nil, err
+	}
+	libraryPath := o.LibraryPath
+	if libraryPath == "" {
+		libraryPath = a.options.LibraryPath
+	}
+	var iconBytes []byte
+	if len(o.Icon) != 0 || o.IconPath != "" {
+		iconBytes, err = iconData(o.Icon, o.IconPath)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		iconBytes = a.iconData
+	}
+	o.UserDataDir = dir
+	o.LibraryPath = libraryPath
+	type windowResult struct {
+		win *Window
+		err error
+	}
+	done := make(chan windowResult, 1)
+	var state atomic.Int32
+	if err = a.enqueueCleanup(func() {
+		if state.Load() != 0 {
+			return
+		}
+		fail := func(err error) {
+			state.CompareAndSwap(0, 2)
+			done <- windowResult{err: err}
+		}
+		if a.closed || a.quitting {
+			fail(ErrClosed)
+			return
+		}
+		if err := ctx.Err(); err != nil {
+			fail(err)
+			return
+		}
+		if err := a.ensureWebKit(o.LibraryPath); err != nil {
+			fail(err)
+			return
+		}
+		sessionEntry, err := a.acquireSession(dir)
+		if err != nil {
+			fail(err)
+			return
+		}
+		receiveToken := rand.Text()
+		n := &nativeWindow{
+			app:            a,
+			options:        o,
+			windowID:       uintptr(linuxWindowIDs.Add(1)),
+			titleBarColors: o.TitleBarColors,
+			bridgeToken:    rand.Text(),
+			receiveToken:   receiveToken,
+			receivePrefix:  "window.__guigoReceive?.(" + bridgeScriptQuoted(receiveToken) + ",",
+			done:           make(chan struct{}),
+			resources:      make(map[uintptr]bool),
+			sessionEntry:   sessionEntry,
+			iconData:       iconBytes,
+			hidden:         o.Hidden,
+		}
+		n.handle = &Window{native: n}
+		n.ctx, n.cancel = context.WithCancel(a.ctx)
+		if err := n.setup(dir); err != nil {
+			n.destroy()
+			fail(err)
+			return
+		}
+		if a.closed || a.quitting {
+			n.destroy()
+			fail(ErrClosed)
+			return
+		}
+		if err := ctx.Err(); err != nil {
+			n.destroy()
+			fail(err)
+			return
+		}
+		if !state.CompareAndSwap(0, 1) {
+			n.destroy()
+			return
+		}
+		n.delivered.Store(true)
+		n.startTitleCallbacks()
+		n.maybeLoadEntry()
+		done <- windowResult{win: n.handle}
+	}, func() {
+		if state.CompareAndSwap(0, 2) {
+			done <- windowResult{err: ErrClosed}
+		}
+	}); err != nil {
+		return nil, err
+	}
+	select {
+	case res := <-done:
+		return res.win, res.err
+	case <-ctx.Done():
+		if state.CompareAndSwap(0, 2) {
+			return nil, ctx.Err()
+		}
+		select {
+		case res := <-done:
+			return res.win, res.err
+		case <-a.done:
+			return nil, ErrClosed
+		}
+	case <-a.done:
+		if state.CompareAndSwap(0, 2) {
+			return nil, ErrClosed
+		}
+		select {
+		case res := <-done:
+			return res.win, res.err
+		default:
+			return nil, ErrClosed
+		}
+	}
 }
 
 // isClosed 查询应用是否已关闭
@@ -1284,11 +1420,14 @@ func (a *nativeApp) enqueueCleanup(fn, discard func()) error {
 // 入参: fn 原生操作
 // 返回: error 执行或关闭错误
 func (a *nativeApp) invoke(fn func() error) error {
-	result := make(chan error, 1)
+	result := acquireInvokeChan()
 	if err := a.enqueueCleanup(func() { result <- fn() }, func() { result <- ErrClosed }); err != nil {
+		releaseInvokeChan(result)
 		return err
 	}
-	return <-result
+	err := <-result
+	releaseInvokeChan(result)
+	return err
 }
 
 // fail 在原生主线程记录首个致命错误并退出应用循环
@@ -1360,6 +1499,86 @@ func (a *nativeApp) shutdown() {
 	}
 }
 
+// handleSystemThemeChanged 排队在原生主线程同步窗口深浅色外观并通知应用主题监听回调
+func (a *nativeApp) handleSystemThemeChanged() {
+	_ = a.enqueue(a.syncSystemTheme)
+}
+
+// syncGTKPreferDark 按当前活动窗口明暗状态按需同步GTK全局深色偏好，混合明暗时回退跟随系统
+// 入参: sysDark 系统深色外观偏好
+func (a *nativeApp) syncGTKPreferDark(sysDark bool) {
+	if !a.gtkReady || gtk.SettingsDefault == nil || glib.ValueInit == nil || glib.ValueBool == nil || glib.SetProperty == nil || glib.ValueUnset == nil {
+		return
+	}
+	var darkCount, lightCount int
+	for _, w := range a.windows {
+		if w.isClosed() || w.window == 0 {
+			continue
+		}
+		dark := sysDark
+		if w.titleBarColors != (TitleBarColors{}) {
+			dark = titleBarColorsDark(w.titleBarColors)
+		}
+		if dark {
+			darkCount++
+		} else {
+			lightCount++
+		}
+	}
+	preferDark := sysDark
+	if darkCount > 0 && lightCount == 0 {
+		preferDark = true
+	} else if lightCount > 0 && darkCount == 0 {
+		preferDark = false
+	}
+	if a.preferDarkApplied && a.preferDarkValue == preferDark {
+		return
+	}
+	settings := gtk.SettingsDefault()
+	if settings == 0 {
+		return
+	}
+	var value nativeValue
+	glib.ValueInit(&value, glibTypeBoolean)
+	glib.ValueBool(&value, linuxBool(preferDark))
+	glib.SetProperty(settings, "gtk-application-prefer-dark-theme", &value)
+	glib.ValueUnset(&value)
+	a.preferDarkApplied = true
+	a.preferDarkValue = preferDark
+}
+
+// syncSystemTheme 刷新跟随系统配色的GTK窗口设置并在深浅色状态变化时异步触发回调
+func (a *nativeApp) syncSystemTheme() {
+	if a.isClosed() {
+		return
+	}
+	dark := systemDark()
+	if a.gtkReady {
+		for _, w := range a.windows {
+			if !w.isClosed() && w.titleBarColors == (TitleBarColors{}) {
+				w.applyWindowTheme(dark)
+				w.queueTitleInfo()
+			}
+		}
+		a.syncGTKPreferDark(dark)
+	}
+	if a.systemThemeKnown && dark == a.lastSystemDark {
+		return
+	}
+	a.lastSystemDark = dark
+	a.systemThemeKnown = true
+	if fn := a.options.OnSystemThemeChanged; fn != nil {
+		go func() {
+			defer func() {
+				if v := recover(); v != nil {
+					a.reportError(fmt.Errorf("OnSystemThemeChanged panic: %v", v))
+				}
+			}()
+			fn(dark)
+		}()
+	}
+}
+
 // reportError 异步向应用报告非致命运行错误
 // 入参: err 异步错误
 func (a *nativeApp) reportError(err error) {
@@ -1369,6 +1588,422 @@ func (a *nativeApp) reportError(err error) {
 			a.options.OnError(err)
 		}()
 	}
+}
+
+// startExternalFilter 为共享会话启动一次性外网拦截过滤器加载，缺失加载接口时回退编译保存
+func (s *linuxWebSession) startExternalFilter() {
+	s.filterStore = webkit.FilterStoreNew(filepath.Join(s.dir, "filters"))
+	if s.filterStore == 0 {
+		s.finishFilter(0, nil)
+		return
+	}
+	s.filterLoading = true
+	s.filterCancel = glib.CancelNew()
+	if webkit.FilterLoad != nil && webkit.FilterLoadFinish != nil {
+		webkit.FilterLoad(s.filterStore, linuxBlockExternalFilterID, s.filterCancel, linuxCallbacks.filterLoaded, s.id)
+		return
+	}
+	s.saveExternalFilter()
+}
+
+// saveExternalFilter 编译并持久化会话级外网拦截规则过滤器
+func (s *linuxWebSession) saveExternalFilter() {
+	rules := []byte(linuxBlockExternalRules)
+	bytesObj := glib.BytesNew(unsafe.Pointer(&rules[0]), uintptr(len(rules)))
+	runtime.KeepAlive(rules)
+	if bytesObj == 0 {
+		s.finishFilter(0, nil)
+		return
+	}
+	webkit.FilterSave(s.filterStore, linuxBlockExternalFilterID, bytesObj, s.filterCancel, linuxCallbacks.filterSaved, s.id)
+	glib.BytesUnref(bytesObj)
+}
+
+// finishFilter 保存会话级共享过滤器并无缝挂接到所有等待中的活动窗口
+// 入参: filter 已就绪的过滤器对象, err 非取消失败错误
+func (s *linuxWebSession) finishFilter(filter uintptr, err error) {
+	s.filterLoading = false
+	s.filterReady = true
+	if filter != 0 {
+		if s.filter != 0 {
+			webkit.FilterUnref(s.filter)
+		}
+		s.filter = filter
+	}
+	if s.filterCancel != 0 {
+		glib.Unref(s.filterCancel)
+		s.filterCancel = 0
+	}
+	if s.filterStore != 0 {
+		glib.Unref(s.filterStore)
+		s.filterStore = 0
+	}
+	waiters := s.filterWaiters
+	s.filterWaiters = nil
+	for _, w := range waiters {
+		if w.isClosed() {
+			continue
+		}
+		if s.filter != 0 && w.manager != 0 {
+			webkit.AddFilter(w.manager, s.filter)
+		} else if err != nil {
+			w.reportError(err)
+		}
+	}
+}
+
+// push 非阻塞追加原始页面消息并按需拉起窗口专属FIFO解码工作Goroutine
+// 入参: item 原始消息载荷, runner 后台解码与路由回调
+// 返回: bool 是否成功入队
+func (q *linuxWebMessageQueue) push(item linuxWebMessageItem, runner func(linuxWebMessageItem)) bool {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		releaseLinuxMsgBuffer(item.buf)
+		return false
+	}
+	q.items = append(q.items, item)
+	if !q.started {
+		q.started = true
+		q.notify = make(chan struct{}, 1)
+		go q.loop(runner)
+	}
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+	q.mu.Unlock()
+	return true
+}
+
+// loop 在后台工作Goroutine按严格到达顺序排空并路由页面消息，窗口关闭时释放残余缓冲退出
+// 入参: runner 后台解码与路由回调
+func (q *linuxWebMessageQueue) loop(runner func(linuxWebMessageItem)) {
+	for {
+		q.mu.Lock()
+		if q.closed {
+			leftover := q.items
+			q.items = nil
+			q.drain = nil
+			q.mu.Unlock()
+			for _, item := range leftover {
+				releaseLinuxMsgBuffer(item.buf)
+			}
+			return
+		}
+		if len(q.items) == 0 {
+			ch := q.notify
+			q.mu.Unlock()
+			<-ch
+			continue
+		}
+		batch := q.items
+		q.items = q.drain[:0]
+		q.drain = nil
+		q.mu.Unlock()
+		for _, item := range batch {
+			runner(item)
+		}
+		clear(batch)
+		q.mu.Lock()
+		if !q.closed && q.drain == nil && cap(batch) <= 1024 {
+			q.drain = batch[:0]
+		}
+		q.mu.Unlock()
+	}
+}
+
+// close 关闭页面消息队列，唤醒退出后台工作Goroutine并回收未处理缓冲
+func (q *linuxWebMessageQueue) close() {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	q.closed = true
+	leftover := q.items
+	q.items = nil
+	q.drain = nil
+	notify := q.notify
+	q.mu.Unlock()
+	if notify != nil {
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
+	}
+	for _, item := range leftover {
+		releaseLinuxMsgBuffer(item.buf)
+	}
+}
+
+// setup 在固定原生线程构建GTK窗口、WebKit视图、外网拦截及事件路由
+// 入参: dir 数据目录绝对路径
+// 返回: error 创建错误
+func (n *nativeWindow) setup(dir string) error {
+	a := n.app
+	n.manager = webkit.ManagerNew()
+	glib.Connect(n.manager, "script-message-received::guigo", linuxCallbacks.message, 0, 0, 0)
+	if webkit.RegisterMessage(n.manager, "guigo", 0) == 0 {
+		return errors.New("register script message handler")
+	}
+	_, maxPending := resolveCallLimits(n.options.MaxConcurrentCalls)
+	script := webkit.ScriptNew(linuxBridgeScript(n.bridgeToken, n.receiveToken, maxPending, n.options.DirectCalls), 1, 0, 0, 0)
+	webkit.AddScript(n.manager, script)
+	webkit.ScriptUnref(script)
+	if !n.options.DevTools {
+		shortcutScript := webkit.ScriptNew(linuxDesktopShortcutScript, 0, 0, 0, 0)
+		webkit.AddScript(n.manager, shortcutScript)
+		webkit.ScriptUnref(shortcutScript)
+	}
+	n.view = n.newView()
+	if n.view == 0 {
+		return errors.New("create WebKitGTK view")
+	}
+	glib.Sink(n.view)
+	n.configureViewSettings()
+	n.applyBackgroundColor()
+	n.window = gtk.WindowNew()
+	glib.Ref(n.window)
+	gtk.Title(n.window, n.options.Title)
+	gtk.Size(n.window, int32(n.options.Width), int32(n.options.Height))
+	gtk.Minimum(n.view, int32(n.options.MinWidth), int32(n.options.MinHeight))
+	gtk.Resizable(n.window, linuxBool(!n.options.FixedSize))
+	a.mu.Lock()
+	a.windows[n.windowID] = n
+	a.mu.Unlock()
+	a.windowsByWidget[n.window] = n
+	a.windowsByView[n.view] = n
+	a.windowsByManager[n.manager] = n
+	n.initTitleBar()
+	if len(n.iconData) != 0 {
+		var err error
+		n.iconDir, err = linuxIconDirectory()
+		if err != nil {
+			return err
+		}
+		iconName := filepath.Base(n.iconDir)
+		if err = os.WriteFile(filepath.Join(n.iconDir, iconName+".png"), n.iconData, 0600); err != nil {
+			return err
+		}
+		gtk.IconPath(gtk.IconTheme(gtk.Display(n.window)), n.iconDir)
+		gtk.IconName(n.window, iconName)
+	}
+	glib.Connect(n.window, "close-request", linuxCallbacks.closing, 0, 0, 0)
+	glib.Connect(n.view, "close", linuxCallbacks.closed, 0, 0, 0)
+	glib.Connect(n.view, "load-changed", linuxCallbacks.loaded, 0, 0, 0)
+	glib.Connect(n.view, "load-failed", linuxCallbacks.loadFailed, 0, 0, 0)
+	glib.Connect(n.view, "decide-policy", linuxCallbacks.policy, 0, 0, 0)
+	glib.Connect(n.view, "web-process-terminated", linuxCallbacks.failed, 0, 0, 0)
+	glib.Connect(n.view, "notify::is-web-process-responsive", linuxCallbacks.responsive, 0, 0, 0)
+	if !n.options.DevTools {
+		glib.Connect(n.view, "context-menu", linuxCallbacks.contextMenu, 0, 0, 0)
+	}
+	if n.options.OnDrop != nil {
+		target := gtk.DropNew(gtk.DropType(), 1)
+		n.dropTarget = target
+		a.windowsByDrop[target] = n
+		gtk.ControllerPhase(target, 1)
+		glib.Connect(target, "drop", linuxCallbacks.drop, 0, 0, 0)
+		gtk.AddController(n.view, target)
+	}
+	n.newPage()
+	n.attachExternalFilter()
+	return nil
+}
+
+// attachExternalFilter 绑定会话级共享外网拦截过滤器，已就绪时零IO零编译直接安装
+func (n *nativeWindow) attachExternalFilter() {
+	s := n.sessionEntry
+	if s == nil {
+		return
+	}
+	if s.filterReady {
+		if s.filter != 0 {
+			webkit.AddFilter(n.manager, s.filter)
+		}
+		return
+	}
+	s.filterWaiters = append(s.filterWaiters, n)
+	if !s.filterLoading {
+		s.startExternalFilter()
+	}
+}
+
+// destroy 在固定原生线程释放单个窗口及其GTK与WebKit资源，不影响应用和其他窗口
+func (n *nativeWindow) destroy() {
+	n.mu.Lock()
+	first := !n.closed
+	n.closed = true
+	n.mu.Unlock()
+	a := n.app
+	if first {
+		n.clearCloseTimer()
+		n.closeRequested = false
+		n.events.close()
+		n.webMessages.close()
+		n.cancel()
+		if n.pageCancel != nil {
+			n.pageCancel()
+		}
+		close(n.done)
+		linuxPrintOperations.Range(func(key, value any) bool {
+			if value.(*linuxPrintOperation).owner == n {
+				linuxEndPrint(key.(uintptr), ErrClosed)
+			}
+			return true
+		})
+		n.printTrack.closeAll()
+		if n.startupTimer != 0 {
+			glib.SourceRemove(n.startupTimer)
+			n.startupTimer = 0
+		}
+		for _, d := range a.dialogsPending {
+			if d.owner == n {
+				glib.Cancel(d.cancel)
+			}
+		}
+		for request := range n.resources {
+			n.finishResponse(request, 499, nil)
+		}
+	}
+	if n.printModalDepth > 0 {
+		n.destroyPending = true
+		return
+	}
+	if n.window != 0 || n.view != 0 || n.manager != 0 || n.sessionEntry != nil {
+		a.mu.Lock()
+		delete(a.windows, n.windowID)
+		a.mu.Unlock()
+		if n.window != 0 {
+			delete(a.windowsByWidget, n.window)
+		}
+		if n.view != 0 {
+			delete(a.windowsByView, n.view)
+		}
+		if n.manager != 0 {
+			delete(a.windowsByManager, n.manager)
+		}
+		if n.dropTarget != 0 {
+			delete(a.windowsByDrop, n.dropTarget)
+			n.dropTarget = 0
+		}
+		if n.captionOverlay != 0 {
+			delete(a.windowsByOverlay, n.captionOverlay)
+			n.captionOverlay = 0
+		}
+		if n.dragOverlay != 0 {
+			delete(a.windowsByOverlay, n.dragOverlay)
+			n.dragOverlay = 0
+		}
+		for i, controls := range n.captionControls {
+			if controls != 0 {
+				delete(a.windowsByControl, controls)
+				n.captionControls[i] = 0
+			}
+		}
+		n.freeTitleBarColors()
+		n.freeThemeStyle()
+		if n.window != 0 {
+			gtk.Destroy(n.window)
+			glib.Unref(n.window)
+			n.window = 0
+		}
+		if a.gtkReady && !a.isClosed() {
+			a.syncGTKPreferDark(systemDark())
+		}
+		if n.view != 0 {
+			glib.Unref(n.view)
+			n.view = 0
+		}
+		if n.manager != 0 {
+			glib.Unref(n.manager)
+			n.manager = 0
+		}
+		if n.iconDir != "" {
+			_ = os.RemoveAll(n.iconDir)
+			n.iconDir = ""
+		}
+		sessionEntry := n.sessionEntry
+		n.sessionEntry = nil
+		a.releaseSession(sessionEntry)
+		if n.delivered.Load() && !n.onCloseSent && n.options.OnClose != nil {
+			n.onCloseSent = true
+			onClose := n.options.OnClose
+			a.closeWG.Add(1)
+			go func() {
+				defer a.closeWG.Done()
+				n.titleBarWG.Wait()
+				defer func() {
+					if v := recover(); v != nil {
+						n.reportError(fmt.Errorf("OnClose panic: %v", v))
+					}
+				}()
+				onClose()
+			}()
+		}
+	}
+}
+
+// maybeLoadEntry 立即启动本地同源入口页导航，不串行等待外网过滤规则异步加载或编译
+func (n *nativeWindow) maybeLoadEntry() {
+	if n.isClosed() || n.entryLoaded || n.view == 0 {
+		return
+	}
+	n.entryLoaded = true
+	entryURL := resourceURL(n.options.EntryPath)
+	n.navigating = true
+	n.navigatingURI = stripFragment(entryURL)
+	n.startupTimer = glib.Timeout(0, 30000, linuxCallbacks.startup, n.windowID, 0)
+	webkit.Load(n.view, entryURL)
+}
+
+// applyBackgroundColor 将已校验的CSS十六进制底色应用至WebKit视图以消除冷启动闪白
+func (n *nativeWindow) applyBackgroundColor() {
+	if n.options.BackgroundColor == "" || n.view == 0 || webkit.SetBackgroundColor == nil {
+		return
+	}
+	c, ok := parseHexColor(n.options.BackgroundColor)
+	if !ok {
+		return
+	}
+	rgba := linuxRGBA{
+		Red:   float32(c.r) / 255,
+		Green: float32(c.g) / 255,
+		Blue:  float32(c.b) / 255,
+		Alpha: float32(c.a) / 255,
+	}
+	webkit.SetBackgroundColor(n.view, &rgba)
+}
+
+// configureViewSettings 配置WebKitGTK桌面应用设置，关闭滑动导航、按安全策略配置硬件加速并按选项控制开发者工具
+func (n *nativeWindow) configureViewSettings() {
+	settings := webkit.ViewSettings(n.view)
+	if settings == 0 {
+		return
+	}
+	webkit.SetDevTools(settings, linuxBool(n.options.DevTools))
+	if webkit.SetSwipeNav != nil {
+		webkit.SetSwipeNav(settings, 0)
+	}
+	if webkit.SetHardwareAccel != nil {
+		webkit.SetHardwareAccel(settings, linuxHardwareAccelPolicy())
+	}
+}
+
+// newView 使用固定参数属性接口创建浏览器对象
+// 返回: uintptr 浏览器对象
+func (n *nativeWindow) newView() uintptr {
+	names := [][]byte{[]byte("web-context\x00"), []byte("network-session\x00"), []byte("user-content-manager\x00")}
+	pointers := [3]*byte{&names[0][0], &names[1][0], &names[2][0]}
+	objects := [3]uintptr{n.sessionEntry.webContext, n.sessionEntry.session, n.manager}
+	var values [3]nativeValue
+	for i := range values {
+		glib.ValueInit(&values[i], 80)
+		glib.ValueObject(&values[i], objects[i])
+		defer glib.ValueUnset(&values[i])
+	}
+	return glib.ObjectNew(webkit.ViewType(), 3, &pointers[0], &values[0])
 }
 
 // isClosed 查询窗口是否已关闭
@@ -1409,11 +2044,14 @@ func (n *nativeWindow) enqueueCleanup(fn, discard func()) error {
 // 入参: fn 原生操作
 // 返回: error 执行或关闭错误
 func (n *nativeWindow) invoke(fn func() error) error {
-	result := make(chan error, 1)
+	result := acquireInvokeChan()
 	if err := n.enqueueCleanup(func() { result <- fn() }, func() { result <- ErrClosed }); err != nil {
+		releaseInvokeChan(result)
 		return err
 	}
-	return <-result
+	err := <-result
+	releaseInvokeChan(result)
+	return err
 }
 
 // newPage 更新页面上下文及调用队列
@@ -1422,32 +2060,262 @@ func (n *nativeWindow) newPage() {
 		n.pageCancel()
 	}
 	n.pageCtx, n.pageCancel = context.WithCancel(n.ctx)
-	n.calls = newCallQueue(n.pageCtx)
+	n.calls = newCallQueue(n.pageCtx, n.options.MaxConcurrentCalls, n.options.DirectCalls)
 	n.generation++
 	n.ready = false
+	n.events.setReady(false)
 }
 
-// evaluate 携带接收凭据将消息投递到当前页面
-// 入参: raw JSON消息
-func (n *nativeWindow) evaluate(raw string) {
-	webkit.Evaluate(n.view, "window.__guigoReceive?.("+bridgeScriptQuoted(n.receiveToken)+","+raw+")", -1, 0, 0, 0, 0, 0)
+// setUnresponsive 在GTK主线程同步更新窗口无响应状态及其原子镜像
+// 入参: value 是否无响应
+func (n *nativeWindow) setUnresponsive(value bool) {
+	n.unresponsive = value
+	n.unresponsiveFlag.Store(value)
 }
 
-// emit 在原生线程发送事件并同步等待完成
-// 入参: raw JSON消息
-// 返回: error 队列上限或关闭错误
-func (n *nativeWindow) emit(raw string) error {
-	return n.invoke(func() error {
-		if !n.ready {
-			if len(n.pendingEvents) >= maxPendingEvents {
-				return errors.New("too many pending events")
-			}
-			n.pendingEvents = append(n.pendingEvents, raw)
-		} else {
-			n.evaluate(raw)
-		}
-		return nil
+// markResponsiveAsync 在后台Goroutine完成鉴权后按需投递至GTK主线程复位无响应状态
+func (n *nativeWindow) markResponsiveAsync() {
+	if !n.unresponsiveFlag.Load() {
+		return
+	}
+	if n.app == nil {
+		n.unresponsiveFlag.Store(false)
+		return
+	}
+	_ = n.enqueue(func() {
+		n.setUnresponsive(false)
 	})
+}
+
+// acquireReceiveScript 复用池化缓冲构造携带接收凭据的页面消息投递脚本字节
+// 入参: raw JSON消息字节
+// 返回: *linuxByteBuffer 池化脚本缓冲
+func (n *nativeWindow) acquireReceiveScript(raw []byte) *linuxByteBuffer {
+	prefix := n.receivePrefix
+	if prefix == "" {
+		prefix = "window.__guigoReceive?.(" + bridgeScriptQuoted(n.receiveToken) + ","
+	}
+	buf := acquireLinuxScriptBuffer()
+	need := len(prefix) + len(raw) + 1
+	if cap(buf.data) < need {
+		buf.data = make([]byte, 0, need)
+	}
+	buf.data = append(buf.data, prefix...)
+	buf.data = append(buf.data, raw...)
+	buf.data = append(buf.data, ')')
+	return buf
+}
+
+// receiveScript 使用预缓存接收前缀与池化缓冲构造携带接收凭据的页面消息投递脚本
+// 入参: raw JSON消息字节
+// 返回: string 可执行脚本
+func (n *nativeWindow) receiveScript(raw []byte) string {
+	buf := n.acquireReceiveScript(raw)
+	script := string(buf.data)
+	releaseLinuxScriptBuffer(buf)
+	return script
+}
+
+// evaluateBuffer 在原生主线程以零字符串拷贝方式执行池化脚本缓冲
+// 入参: buf 池化脚本缓冲
+func (n *nativeWindow) evaluateBuffer(buf *linuxByteBuffer) {
+	if buf == nil || len(buf.data) == 0 || n.view == 0 {
+		return
+	}
+	script := unsafe.String(&buf.data[0], len(buf.data))
+	webkit.Evaluate(n.view, script, int64(len(buf.data)), 0, 0, 0, 0, 0)
+	runtime.KeepAlive(buf)
+}
+
+// evaluateEnvelopeAsync 在后台完成信封JSON编码与池化脚本拼接后投递GTK主线程执行
+// 入参: generation 页面代际, reply 待发送信封, cancelQueue 失败待取消调用队列, cancelID 失败待取消调用标识
+func (n *nativeWindow) evaluateEnvelopeAsync(generation uint64, reply envelope, cancelQueue *callQueue, cancelID string) {
+	jb, raw, _ := marshalReplyBuffer(reply)
+	scriptBuf := n.acquireReceiveScript(raw)
+	releaseJSONBuffer(jb)
+	err := n.enqueueCleanup(func() {
+		defer releaseLinuxScriptBuffer(scriptBuf)
+		if !n.isClosed() && generation == n.generation && n.pageCtx != nil && n.pageCtx.Err() == nil {
+			n.evaluateBuffer(scriptBuf)
+		} else if cancelQueue != nil {
+			cancelQueue.remove(cancelID)
+		}
+	}, func() {
+		releaseLinuxScriptBuffer(scriptBuf)
+		if cancelQueue != nil {
+			cancelQueue.remove(cancelID)
+		}
+	})
+	if err != nil {
+		releaseLinuxScriptBuffer(scriptBuf)
+		if cancelQueue != nil {
+			cancelQueue.remove(cancelID)
+		}
+	}
+}
+
+// runWebMessageCall 在后台Goroutine执行业务调用并将结果池化编码后投递GTK主线程发送
+// 入参: calls 页面调用队列, call 待执行调用, generation 页面代际, id 调用标识
+func (n *nativeWindow) runWebMessageCall(calls *callQueue, call *pendingCall, generation uint64, id string) {
+	reply := calls.run(call, n.options.Bindings, nil, 0)
+	needAck := reply.NeedAck
+	jb, raw, ok := marshalReplyBuffer(reply)
+	if needAck && !ok {
+		calls.finish(call)
+		needAck = false
+	}
+	scriptBuf := n.acquireReceiveScript(raw)
+	releaseJSONBuffer(jb)
+	err := n.enqueueCleanup(func() {
+		defer releaseLinuxScriptBuffer(scriptBuf)
+		if !n.isClosed() && generation == n.generation && n.pageCtx != nil && n.pageCtx.Err() == nil {
+			n.evaluateBuffer(scriptBuf)
+		} else if needAck {
+			calls.remove(id)
+		}
+	}, func() {
+		releaseLinuxScriptBuffer(scriptBuf)
+		if needAck {
+			calls.remove(id)
+		}
+	})
+	if err != nil {
+		releaseLinuxScriptBuffer(scriptBuf)
+		if needAck {
+			calls.remove(id)
+		}
+	}
+}
+
+// handleWebMessage 在后台工作Goroutine执行JSON反序列化、凭据校验与命令路由
+// 入参: item 原始页面消息项
+func (n *nativeWindow) handleWebMessage(item linuxWebMessageItem) {
+	var received struct {
+		envelope
+		Token string `json:"token"`
+	}
+	unmarshalErr := json.Unmarshal(item.buf.data, &received)
+	releaseLinuxMsgBuffer(item.buf)
+	if unmarshalErr != nil {
+		n.reportError(unmarshalErr)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(received.Token), []byte(n.bridgeToken)) != 1 {
+		return
+	}
+	if n.isClosed() {
+		return
+	}
+	n.markResponsiveAsync()
+	calls := item.calls
+	if calls == nil {
+		return
+	}
+	message := received.envelope
+	switch message.Type {
+	case "notify":
+		if n.options.OnNotify != nil && message.Name != "" {
+			calls.enqueueNotify(message.Name, message.Args, n.options.OnNotify, n.reportError)
+		}
+	case "cancel":
+		calls.remove(message.ID)
+	case "accept":
+		calls.accept(message.ID)
+	case "call":
+		call, err := calls.add(message)
+		if err != nil {
+			n.evaluateEnvelopeAsync(item.generation, envelope{Type: "reply", ID: message.ID, Error: err.Error()}, nil, "")
+			return
+		}
+		if message.Binary {
+			n.evaluateEnvelopeAsync(item.generation, envelope{Type: "upload", ID: message.ID}, calls, message.ID)
+			return
+		}
+		go n.runWebMessageCall(calls, call, item.generation, message.ID)
+	}
+}
+
+// evaluateEventBatch 在原生主线程将一批积压事件合并为单条信封并复用池化脚本缓冲一次求值发送
+// 入参: batch 待发送事件切片
+func (n *nativeWindow) evaluateEventBatch(batch [][]byte) {
+	if len(batch) == 0 || n.view == 0 {
+		return
+	}
+	jb, raw := buildEventBatchBuffer(batch)
+	scriptBuf := n.acquireReceiveScript(raw)
+	releaseJSONBuffer(jb)
+	n.evaluateBuffer(scriptBuf)
+	releaseLinuxScriptBuffer(scriptBuf)
+}
+
+// flushEvents 在原生主线程排空待发事件队列并批合并发送
+func (n *nativeWindow) flushEvents() {
+	if n.isClosed() || n.view == 0 {
+		return
+	}
+	batch := n.events.drainBatch()
+	if len(batch) == 0 {
+		return
+	}
+	n.evaluateEventBatch(batch)
+	n.events.recycleBatch(batch)
+}
+
+// emit 非阻塞将已编码事件入队并合并唤醒原生主线程
+// 入参: raw 已编码事件项字节
+// 返回: error 队列上限或关闭错误
+func (n *nativeWindow) emit(raw []byte) error {
+	if n.isClosed() {
+		return ErrClosed
+	}
+	needWake, err := n.events.push(raw)
+	if needWake {
+		if wakeErr := n.enqueue(n.flushEvents); wakeErr != nil {
+			n.events.clearScheduled()
+			if errors.Is(wakeErr, ErrClosed) {
+				return ErrClosed
+			}
+			if err == nil {
+				return wakeErr
+			}
+		}
+	}
+	return err
+}
+
+// emitContext 带上下文背压将已编码事件入队并在队满时等待原生主线程排空
+// 入参: ctx 等待上下文, raw 已编码事件项字节
+// 返回: error 上下文取消或关闭错误
+func (n *nativeWindow) emitContext(ctx context.Context, raw []byte) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if n.isClosed() {
+			return ErrClosed
+		}
+		needWake, waitCh, err := n.events.pushOrWait(raw)
+		if needWake {
+			if wakeErr := n.enqueue(n.flushEvents); wakeErr != nil {
+				n.events.clearScheduled()
+				if errors.Is(wakeErr, ErrClosed) {
+					return ErrClosed
+				}
+				return wakeErr
+			}
+		}
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, ErrEventQueueFull) {
+			return err
+		}
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // activate 首次显示后请求桌面恢复最小化窗口并激活
@@ -1478,17 +2346,98 @@ func (n *nativeWindow) close() error {
 	return n.enqueue(n.requestClose)
 }
 
-// requestClose 异步检查业务关闭回调，未设置回调时直接触发beforeunload
+// clearCloseTimer 取消并清空TryClose超时兜底定时器
+func (n *nativeWindow) clearCloseTimer() {
+	if n.closeTimer != 0 {
+		if glib.SourceRemove != nil {
+			glib.SourceRemove(n.closeTimer)
+		}
+		n.closeTimer = 0
+	}
+}
+
+// handleProcessFailed 报告渲染进程异常终止，在销毁窗口前先同步完成OnProcessFailed且避免主线程重入死锁
+// 入参: err 进程异常错误
+func (n *nativeWindow) handleProcessFailed(err error) {
+	if n.isClosed() || n.processFailing {
+		return
+	}
+	n.processFailing = true
+	n.clearCloseTimer()
+	n.closeRequested = false
+	if n.pageCancel != nil {
+		n.pageCancel()
+	}
+	n.reportError(err)
+	onProcessFailed := n.options.OnProcessFailed
+	if onProcessFailed == nil {
+		n.destroy()
+		return
+	}
+	n.app.closeWG.Add(1)
+	go func() {
+		defer n.app.closeWG.Done()
+		func() {
+			defer func() {
+				if v := recover(); v != nil {
+					n.reportError(fmt.Errorf("OnProcessFailed panic: %v", v))
+				}
+			}()
+			onProcessFailed(err)
+		}()
+		_ = n.enqueue(n.destroy)
+	}()
+}
+
+// tryClose 触发WebKit关闭检查并安装超时状态检查定时器，确认无响应时立即销毁
+func (n *nativeWindow) tryClose() {
+	if n.isClosed() {
+		return
+	}
+	if n.view == 0 || n.processFailing || n.unresponsive || (webkit.Responsive != nil && webkit.Responsive(n.view) == 0) {
+		n.clearCloseTimer()
+		n.closeRequested = false
+		n.destroy()
+		return
+	}
+	n.clearCloseTimer()
+	n.closeRequested = true
+	if glib.Timeout != nil {
+		n.closeTimer = glib.Timeout(0, linuxCloseTimeoutMS, linuxCallbacks.closeTimeout, n.windowID, 0)
+	}
+	webkit.TryClose(n.view)
+}
+
+// requestClose 异步检查业务关闭回调，无响应或进程异常时直接销毁，否则触发beforeunload并限时检查响应状态
 func (n *nativeWindow) requestClose() {
 	if n.isClosed() {
+		return
+	}
+	if n.ctx.Err() != nil || n.view == 0 || n.processFailing {
+		n.destroy()
 		return
 	}
 	if n.closing {
 		n.closePending = true
 		return
 	}
+	if webkit.Responsive != nil {
+		n.setUnresponsive(webkit.Responsive(n.view) == 0)
+	}
+	if n.closeRequested {
+		if n.unresponsive {
+			n.clearCloseTimer()
+			n.closeRequested = false
+			n.destroy()
+		}
+		return
+	}
+	if n.unresponsive {
+		n.destroy()
+		return
+	}
 	if n.options.OnClosing == nil {
-		webkit.TryClose(n.view)
+		n.tryClose()
 		return
 	}
 	n.closing = true
@@ -1516,7 +2465,7 @@ func (n *nativeWindow) requestClose() {
 				}
 				return
 			}
-			webkit.TryClose(n.view)
+			n.tryClose()
 		})
 	}()
 }
@@ -1568,6 +2517,7 @@ func (n *nativeWindow) initTitleBar() {
 		gtk.Child(n.window, n.captionOverlay)
 	} else {
 		gtk.Child(n.window, n.view)
+		n.syncDarkTheme()
 	}
 	glib.Connect(n.window, "notify::is-active", linuxCallbacks.titleChanged, 0, 0, 0)
 	glib.Connect(n.window, "notify::maximized", linuxCallbacks.titleChanged, 0, 0, 0)
@@ -1575,8 +2525,77 @@ func (n *nativeWindow) initTitleBar() {
 	n.updateTitleInfo()
 }
 
-// initTitleBarColors 仅为当前窗口按钮附加配色，不改动主题按钮的尺寸和交互状态
+// applyWindowTheme 为当前窗口维护专属明暗CSS类并注入完整窗口级配色规则
+// 入参: sysDark 系统深色外观偏好
+func (n *nativeWindow) applyWindowTheme(sysDark bool) {
+	if n.window == 0 {
+		return
+	}
+	dark := sysDark
+	if n.titleBarColors != (TitleBarColors{}) {
+		dark = titleBarColorsDark(n.titleBarColors)
+	}
+	winClass := fmt.Sprintf("guigo-window-%x", n.window)
+	if gtk.CSSClass != nil {
+		gtk.CSSClass(n.window, winClass)
+		if dark {
+			if gtk.CSSRemoveClass != nil {
+				gtk.CSSRemoveClass(n.window, "guigo-light")
+			}
+			gtk.CSSClass(n.window, "guigo-dark")
+		} else {
+			if gtk.CSSRemoveClass != nil {
+				gtk.CSSRemoveClass(n.window, "guigo-dark")
+			}
+			gtk.CSSClass(n.window, "guigo-light")
+		}
+	}
+	n.freeThemeStyle()
+	if gtk.CSSProviderNew == nil || gtk.CSSLoad == nil || gtk.CSSAdd == nil || gtk.Display == nil {
+		return
+	}
+	display := gtk.Display(n.window)
+	if display == 0 {
+		return
+	}
+	provider := gtk.CSSProviderNew()
+	if provider == 0 {
+		return
+	}
+	css := linuxWindowThemeCSS(winClass, n.titleBarColors, dark)
+	gtk.CSSLoad(provider, css, int64(len(css)))
+	gtk.CSSAdd(display, provider, 600)
+	n.themeStyle, n.themeDisplay = provider, display
+}
+
+// syncDarkTheme 同步当前窗口级深浅色CSS规则并按需协调应用级GTK深色偏好
+func (n *nativeWindow) syncDarkTheme() {
+	if n.window == 0 {
+		return
+	}
+	sysDark := systemDark()
+	n.applyWindowTheme(sysDark)
+	if n.app != nil {
+		n.app.syncGTKPreferDark(sysDark)
+	}
+}
+
+// freeThemeStyle 移除当前窗口专属的局部主题样式提供者并释放引用
+func (n *nativeWindow) freeThemeStyle() {
+	if n.themeStyle != 0 {
+		if gtk.CSSRemove != nil && n.themeDisplay != 0 {
+			gtk.CSSRemove(n.themeDisplay, n.themeStyle)
+		}
+		if glib.Unref != nil {
+			glib.Unref(n.themeStyle)
+		}
+		n.themeStyle, n.themeDisplay = 0, 0
+	}
+}
+
+// initTitleBarColors 同步当前窗口深浅色局部样式并为窗口按钮附加配色，不改动主题按钮的尺寸和交互状态
 func (n *nativeWindow) initTitleBarColors() {
+	n.syncDarkTheme()
 	colors := n.titleBarColors
 	if colors == (TitleBarColors{}) {
 		return
@@ -1587,13 +2606,23 @@ func (n *nativeWindow) initTitleBarColors() {
 	gtk.CSSLoad(n.captionStyle, css, int64(len(css)))
 	gtk.CSSAdd(n.captionDisplay, n.captionStyle, 600)
 	for _, controls := range n.captionControls {
-		gtk.CSSClass(controls, class)
+		if controls != 0 && gtk.CSSClass != nil {
+			gtk.CSSClass(controls, class)
+		}
 	}
 }
 
 // freeTitleBarColors 移除显示器上的临时样式并释放当前窗口持有的引用
 func (n *nativeWindow) freeTitleBarColors() {
 	if n.captionStyle != 0 {
+		if n.window != 0 && gtk.CSSRemoveClass != nil {
+			class := fmt.Sprintf("guigo-caption-%x", n.window)
+			for _, controls := range n.captionControls {
+				if controls != 0 {
+					gtk.CSSRemoveClass(controls, class)
+				}
+			}
+		}
 		gtk.CSSRemove(n.captionDisplay, n.captionStyle)
 		glib.Unref(n.captionStyle)
 		n.captionStyle, n.captionDisplay = 0, 0
@@ -1637,7 +2666,28 @@ func (n *nativeWindow) setWindowMaterial(material WindowMaterial) error {
 	return n.invoke(func() error { return nil })
 }
 
-// setDragRegions 将已校验的逻辑像素区域交给GTK原生WindowHandle处理真实输入事件
+// setBackgroundColor 在GTK主线程更新WebKit视图背景色，空值恢复默认纯白底色
+// 入参: color 已校验的CSS十六进制颜色或空值
+// 返回: error 调度错误
+func (n *nativeWindow) setBackgroundColor(color string) error {
+	return n.invoke(func() error {
+		if n.options.BackgroundColor == color {
+			return nil
+		}
+		n.options.BackgroundColor = color
+		if color == "" {
+			if n.view != 0 && webkit.SetBackgroundColor != nil {
+				rgba := linuxRGBA{Red: 1, Green: 1, Blue: 1, Alpha: 1}
+				webkit.SetBackgroundColor(n.view, &rgba)
+			}
+			return nil
+		}
+		n.applyBackgroundColor()
+		return nil
+	})
+}
+
+// setDragRegions 将已校验的逻辑像素区域交给GTK原生WindowHandle处理真实输入事件，区域未变直接短路并复用已有控件
 // 入参: regions 客户区拖动矩形，空切片清除全部区域
 // 返回: error 模式或关闭错误
 func (n *nativeWindow) setDragRegions(regions []Rect) error {
@@ -1645,17 +2695,35 @@ func (n *nativeWindow) setDragRegions(regions []Rect) error {
 		if n.options.TitleBar != TitleBarContent {
 			return errors.New("drag regions require content title bar")
 		}
-		for _, handle := range n.dragHandles {
-			gtk.OverlayRemove(n.dragOverlay, handle.widget)
+		if slices.Equal(n.dragRegions, regions) {
+			return nil
 		}
-		n.dragHandles = nil
+		n.dragRegions = regions
+		reused := false
+		index := 0
 		for _, region := range regions {
 			if region.Width == 0 || region.Height == 0 {
 				continue
 			}
-			handle := gtk.WindowHandle()
-			n.dragHandles = append(n.dragHandles, linuxDragHandle{widget: handle, region: region})
-			gtk.OverlayAdd(n.dragOverlay, handle)
+			if index < len(n.dragHandles) {
+				if n.dragHandles[index].region != region {
+					n.dragHandles[index].region = region
+					reused = true
+				}
+			} else {
+				handle := gtk.WindowHandle()
+				n.dragHandles = append(n.dragHandles, linuxDragHandle{widget: handle, region: region})
+				gtk.OverlayAdd(n.dragOverlay, handle)
+			}
+			index++
+		}
+		for i := index; i < len(n.dragHandles); i++ {
+			gtk.OverlayRemove(n.dragOverlay, n.dragHandles[i].widget)
+		}
+		clear(n.dragHandles[index:])
+		n.dragHandles = n.dragHandles[:index]
+		if reused && n.dragOverlay != 0 && gtk.QueueAllocate != nil {
+			gtk.QueueAllocate(n.dragOverlay)
 		}
 		return nil
 	})

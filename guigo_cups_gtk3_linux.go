@@ -48,6 +48,25 @@ func loadCUPS() error {
 				defer C.free(unsafe.Pointer(key))
 				return uintptr(C.guigo3CupsFind(unsafe.Pointer(destination), C.uintptr_t(info), key, 1))
 			},
+			Count: func(attr uintptr) int32 {
+				return int32(C.guigo3CupsCount(C.uintptr_t(attr)))
+			},
+			ValueTag: func(attr uintptr) int32 {
+				return int32(C.guigo3CupsValueTag(C.uintptr_t(attr)))
+			},
+			Collection: func(attr uintptr, index int32) uintptr {
+				return uintptr(C.guigo3CupsCollection(C.uintptr_t(attr), C.int(index)))
+			},
+			FindAttribute: func(item uintptr, name string, tag int32) uintptr {
+				key := C.CString(name)
+				defer C.free(unsafe.Pointer(key))
+				return uintptr(C.guigo3CupsFindAttribute(C.uintptr_t(item), key, C.int(tag)))
+			},
+			MediaName: func(_ uintptr, dest *cupsDestination, info uintptr, name string, flags uint32, media *cupsMedia) int32 {
+				key := C.CString(name)
+				defer C.free(unsafe.Pointer(key))
+				return int32(C.guigo3CupsMediaName(unsafe.Pointer(dest), C.uintptr_t(info), key, C.uint(flags), unsafe.Pointer(media)))
+			},
 			Integer: func(attribute uintptr, index int32) int32 {
 				return int32(C.guigo3CupsInteger(C.uintptr_t(attribute), C.int(index)))
 			},

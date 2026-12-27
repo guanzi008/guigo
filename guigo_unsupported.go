@@ -98,6 +98,13 @@ func (a *nativeApp) dialog(ctx context.Context, owner *nativeWindow, o DialogOpt
 	return "", ErrUnsupportedPlatform
 }
 
+// saveDialog 返回平台不支持错误
+// 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项
+// 返回: SaveResult 空保存结果, error 平台错误
+func (a *nativeApp) saveDialog(ctx context.Context, owner *nativeWindow, o DialogOptions) (SaveResult, error) {
+	return SaveResult{}, ErrUnsupportedPlatform
+}
+
 // dialogs 返回平台不支持错误
 // 入参: ctx 调用上下文, owner 所属窗口, o 对话框选项, mode 对话框类型
 // 返回: []string 空路径列表, error 平台错误
@@ -152,10 +159,30 @@ func (n *nativeWindow) print(ctx context.Context, o PrintOptions) (PrintResult, 
 	return PrintResult{}, ErrUnsupportedPlatform
 }
 
-// emit 返回平台不支持错误
-// 入参: raw 消息文本
+// printing 返回未适配平台的打印状态
+// 返回: bool 未适配平台返回false
+func (n *nativeWindow) printing() bool {
+	return false
+}
+
+// waitPrint 返回未适配平台的打印等待错误
+// 入参: ctx 等待上下文
 // 返回: error 平台错误
-func (n *nativeWindow) emit(raw string) error {
+func (n *nativeWindow) waitPrint(ctx context.Context) error {
+	return ErrUnsupportedPlatform
+}
+
+// emit 返回平台不支持错误
+// 入参: raw 消息字节
+// 返回: error 平台错误
+func (n *nativeWindow) emit(raw []byte) error {
+	return ErrUnsupportedPlatform
+}
+
+// emitContext 返回平台不支持错误
+// 入参: ctx 等待上下文, raw 消息字节
+// 返回: error 平台错误
+func (n *nativeWindow) emitContext(ctx context.Context, raw []byte) error {
 	return ErrUnsupportedPlatform
 }
 
@@ -199,6 +226,13 @@ func (n *nativeWindow) dialog(ctx context.Context, o DialogOptions, mode int) (s
 	return "", ErrUnsupportedPlatform
 }
 
+// saveDialog 返回平台不支持错误
+// 入参: ctx 调用上下文, o 对话框选项
+// 返回: SaveResult 空保存结果, error 平台错误
+func (n *nativeWindow) saveDialog(ctx context.Context, o DialogOptions) (SaveResult, error) {
+	return SaveResult{}, ErrUnsupportedPlatform
+}
+
 // dialogs 返回平台不支持错误
 // 入参: ctx 调用上下文, o 对话框选项, mode 对话框类型
 // 返回: []string 空路径列表, error 平台错误
@@ -217,5 +251,12 @@ func (n *nativeWindow) setTitleBarColors(colors TitleBarColors) error {
 // 入参: material 窗口材质
 // 返回: error 平台错误
 func (n *nativeWindow) setWindowMaterial(material WindowMaterial) error {
+	return ErrUnsupportedPlatform
+}
+
+// setBackgroundColor 返回未适配平台错误
+// 入参: color 窗口背景色
+// 返回: error 平台错误
+func (n *nativeWindow) setBackgroundColor(color string) error {
 	return ErrUnsupportedPlatform
 }

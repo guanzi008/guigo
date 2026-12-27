@@ -13,6 +13,11 @@ static char *(*option)(const char *, int, void *);
 static int (*supported)(void *, void *, void *, const char *, const char *);
 static void *(*find_default)(void *, void *, void *, const char *);
 static void *(*find_supported)(void *, void *, void *, const char *);
+static int (*get_count)(void *);
+static int (*value_tag)(void *);
+static void *(*collection)(void *, int);
+static void *(*find_attribute)(void *, const char *, int);
+static int (*media_name)(void *, void *, void *, const char *, unsigned, void *);
 static int (*integer)(void *, int);
 static int (*range)(void *, int, int *);
 static char *(*string)(void *, int, void *);
@@ -32,6 +37,11 @@ int guigo3CupsLoad(void) {
     supported = dlsym(cups_library, "cupsCheckDestSupported");
     find_default = dlsym(cups_library, "cupsFindDestDefault");
     find_supported = dlsym(cups_library, "cupsFindDestSupported");
+    get_count = dlsym(cups_library, "ippGetCount");
+    value_tag = dlsym(cups_library, "ippGetValueTag");
+    collection = dlsym(cups_library, "ippGetCollection");
+    find_attribute = dlsym(cups_library, "ippFindAttribute");
+    media_name = dlsym(cups_library, "cupsGetDestMediaByName");
     integer = dlsym(cups_library, "ippGetInteger");
     range = dlsym(cups_library, "ippGetRange");
     string = dlsym(cups_library, "ippGetString");
@@ -41,6 +51,7 @@ int guigo3CupsLoad(void) {
     media_size = dlsym(cups_library, "cupsGetDestMediaBySize");
     if (!dests || !free_dests || !dest_info || !free_info || !option || !supported ||
         !find_default || !find_supported || !integer || !range || !string ||
+        !get_count || !value_tag || !collection || !find_attribute || !media_name ||
         !media_count || !media_index || !media_default || !media_size) {
         dlclose(cups_library);
         cups_library = NULL;
@@ -58,6 +69,11 @@ int guigo3CupsSupported(void *destination, uintptr_t info, char *name, char *val
 uintptr_t guigo3CupsFind(void *destination, uintptr_t info, char *name, int support) {
     return (uintptr_t)(support ? find_supported(NULL, destination, (void *)info, name) : find_default(NULL, destination, (void *)info, name));
 }
+int guigo3CupsCount(uintptr_t attribute) { return get_count((void *)attribute); }
+int guigo3CupsValueTag(uintptr_t attribute) { return value_tag((void *)attribute); }
+uintptr_t guigo3CupsCollection(uintptr_t attribute, int index) { return (uintptr_t)collection((void *)attribute, index); }
+uintptr_t guigo3CupsFindAttribute(uintptr_t item, char *name, int tag) { return (uintptr_t)find_attribute((void *)item, name, tag); }
+int guigo3CupsMediaName(void *destination, uintptr_t info, char *name, unsigned flags, void *media) { return media_name(NULL, destination, (void *)info, name, flags, media); }
 int guigo3CupsInteger(uintptr_t attribute, int index) { return integer((void *)attribute, index); }
 int guigo3CupsRange(uintptr_t attribute, int index, int *upper) { return range((void *)attribute, index, upper); }
 char *guigo3CupsString(uintptr_t attribute, int index) { return string((void *)attribute, index, NULL); }

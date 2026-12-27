@@ -3,7 +3,8 @@
 int guigo3CanClose(void) { return 1; }
 void guigo3Ready(void) {}
 void guigo3TitleChanged(int active, int maximized) {}
-void guigo3DialogFinished(unsigned long long id, int status, char **paths, int count) {}
+void guigo3DialogFinished(unsigned long long id, int status, char **paths, int count, int filter_index) {}
+void guigo3PrintFinished(unsigned long long id, int status, char *message) {}
 int guigo3AllowNavigation(const char *uri, int new_window, int user_gesture) { return 1; }
 void guigo3NavigationStarted(void) {}
 
