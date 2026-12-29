@@ -362,6 +362,15 @@ func titlebarCSS(colors TitleBarColors) string {
 		colors.Background, colors.Foreground, colors.InactiveBackground, colors.InactiveForeground)
 }
 
+// GTK 3 的回环 HTTP 请求已经有标准请求头，回调结束时释放引用。
+type fastResourceHeaders struct {
+	headers http.Header
+}
+
+func (h *fastResourceHeaders) active() bool              { return h.headers != nil }
+func (h *fastResourceHeaders) header(name string) string { return h.headers.Get(name) }
+func (h *fastResourceHeaders) close()                    { h.headers = nil }
+
 func (n *nativeWindow) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if "http://"+r.Host != n.origin || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != n.origin) {
@@ -386,8 +395,16 @@ func (n *nativeWindow) handler() http.Handler {
 			return
 		}
 		if n.options.FastResourceHandler != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-			res, hit, err := invokeFastResourceHandler(n.options.FastResourceHandler, r.Method, n.origin+r.URL.RequestURI(), r.Header.Get("Range"), r.Header.Get("If-None-Match"))
+			req := FastResourceRequest{
+				Method: r.Method,
+				URL:    n.origin + r.URL.RequestURI(),
+				native: fastResourceHeaders{headers: r.Header},
+			}
+			res, hit, err := invokeFastResourceHandler(n.options.FastResourceHandler, &req)
 			if err != nil {
+				if res != nil && res.Body != nil {
+					res.Body.Close()
+				}
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
