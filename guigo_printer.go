@@ -181,13 +181,20 @@ func isPWGDimension(segment string) bool {
 	return true
 }
 
-// pwgPaperBaseName 剥离PWG纸张名末尾尺寸后缀并转为小写基础名
+// pwgPaperBaseName 去除尺寸段以及 CUPS 追加的纸盒、介质和无边距标记。
 // 入参: id 原始纸张标识
 // 返回: string 小写基础名
 func pwgPaperBaseName(id string) string {
 	lower := strings.ToLower(strings.TrimSpace(id))
-	if idx := strings.LastIndexByte(lower, '_'); idx > 0 && isPWGDimension(lower[idx+1:]) {
-		return lower[:idx]
+	for rest := lower; len(rest) > 0; {
+		idx := strings.LastIndexByte(rest, '_')
+		if idx <= 0 {
+			break
+		}
+		if isPWGDimension(rest[idx+1:]) {
+			return rest[:idx]
+		}
+		rest = rest[:idx]
 	}
 	return lower
 }

@@ -196,10 +196,21 @@ func cupsDefaultPaperID(papers []PrintPaper, preferences ...string) string {
 		if paper, ok := findPaperByID(papers, name); ok {
 			return paper.ID
 		}
+		name = strings.ToLower(name)
+		borderless := strings.HasSuffix(name, ".borderless") || strings.HasSuffix(name, "_borderless")
+		base := pwgPaperBaseName(strings.TrimSuffix(name, ".borderless"))
+		fallback := ""
 		for _, paper := range papers {
-			if strings.EqualFold(paper.Name, name) || strings.EqualFold(pwgPaperBaseName(paper.ID), name) {
+			if !strings.EqualFold(paper.Name, base) && pwgPaperBaseName(paper.ID) != base {
+				continue
+			}
+			if strings.HasSuffix(strings.ToLower(paper.ID), "_borderless") == borderless {
 				return paper.ID
 			}
+			fallback = paper.ID
+		}
+		if fallback != "" {
+			return fallback
 		}
 	}
 	return ""
@@ -292,7 +303,7 @@ func queryCUPSPrinter(ctx context.Context, o PrintOptions, cups cupsAPI) (Printe
 		// 旧版 libcups 在队列没有本地 media 选项时会直接返回 Letter。
 		ippDefault := nativeString(cups.String(cups.FindDefault(0, selected, info, "media"), 0, 0))
 		o.PaperID = cupsDefaultPaperID(p.Papers, option("media"), option("PageSize"), option("PageRegion"), ippDefault)
-		if o.PaperID == "" && ippDefault == "" {
+		if o.PaperID == "" && (ippDefault == "" || strings.EqualFold(ippDefault, "unknown")) {
 			o.PaperID = cupsDefaultPaperID(p.Papers, "A4")
 		}
 		if o.PaperID == "" {
