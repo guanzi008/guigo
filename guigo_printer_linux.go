@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"sync"
 	"unsafe"
 )
@@ -184,6 +185,26 @@ func cupsResolvePaper(ctx context.Context, printer, paperID string, cups cupsAPI
 	return PrintPaper{}, fmt.Errorf("%w: paper id %s", ErrPrintUnsupported, paperID)
 }
 
+// 本地 lpoptions 可能使用 A4 这样的 PPD 名称，IPP 则通常返回完整的 PWG 标识。
+func cupsDefaultPaperID(papers []PrintPaper, preferences ...string) string {
+	for _, preference := range preferences {
+		name, _, _ := strings.Cut(preference, ",")
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if paper, ok := findPaperByID(papers, name); ok {
+			return paper.ID
+		}
+		for _, paper := range papers {
+			if strings.EqualFold(paper.Name, name) || strings.EqualFold(pwgPaperBaseName(paper.ID), name) {
+				return paper.ID
+			}
+		}
+	}
+	return ""
+}
+
 // queryCUPSPrinter 将独立CUPS能力快照转换为跨平台设备数据
 // 入参: ctx 查询上下文, o 待核对设备设置, cups 已加载的CUPS接口
 // 返回: PrinterProfile 设备能力及当前纸面, error 配置、查询或取消错误
@@ -225,21 +246,11 @@ func queryCUPSPrinter(ctx context.Context, o PrintOptions, cups cupsAPI) (Printe
 		cups.Range(attr, 0, &upper)
 		p.MaxCopies = max(1, min(999, int(upper)))
 	}
-	mediaCount := cups.MediaCount(0, selected, info, 0)
-	if mediaCount < 0 || mediaCount > 4096 {
-		return p, fmt.Errorf("invalid CUPS paper count")
-	}
-	for i := int32(0); i < mediaCount; i++ {
-		if err := ctx.Err(); err != nil {
-			return p, err
-		}
-		var media cupsMedia
-		if cups.MediaIndex(0, selected, info, i, 0, &media) != 0 && media.Width > 0 && media.Height > 0 {
-			id := cupsMediaName(&media)
-			p.Papers = append(p.Papers, PrintPaper{ID: id, Name: pwgPaperDisplayName(id), Width: float64(media.Width) / 100, Height: float64(media.Height) / 100})
-		}
-	}
-	flags := uint32(4)
+	const (
+		mediaDuplex = 2 // CUPS_MEDIA_FLAGS_DUPLEX
+		mediaExact  = 4 // CUPS_MEDIA_FLAGS_EXACT
+	)
+	var flags uint32
 	if o.Duplex == "" {
 		o.Duplex = map[string]PrintDuplex{"two-sided-long-edge": PrintDuplexLongEdge, "two-sided-short-edge": PrintDuplexShortEdge}[defaultString("sides")]
 		if o.Duplex == "" {
@@ -250,40 +261,70 @@ func queryCUPSPrinter(ctx context.Context, o PrintOptions, cups cupsAPI) (Printe
 		if cups.Supported(0, selected, info, "sides", map[PrintDuplex]string{PrintDuplexLongEdge: "two-sided-long-edge", PrintDuplexShortEdge: "two-sided-short-edge"}[o.Duplex]) == 0 {
 			return p, fmt.Errorf("%w: duplex mode", ErrPrintUnsupported)
 		}
-		flags |= 2
+		flags = mediaDuplex
 	}
-	var media cupsMedia
-	if o.PaperID != "" {
-		if _, ok := findPaperByID(p.Papers, o.PaperID); !ok || cups.MediaName(0, selected, info, o.PaperID, flags, &media) == 0 || media.Width <= 0 || media.Height <= 0 {
-			return p, fmt.Errorf("%w: paper id %s", ErrPrintUnsupported, o.PaperID)
+	mediaCount := cups.MediaCount(0, selected, info, flags)
+	if mediaCount < 0 || mediaCount > 4096 {
+		return p, fmt.Errorf("invalid CUPS paper count")
+	}
+	// PPD 会把纸张尺寸取整到点。保留驱动枚举的原始尺寸和边距，避免按标准尺寸回查失败。
+	byID := make(map[string]cupsMedia, mediaCount)
+	for i := int32(0); i < mediaCount; i++ {
+		if err := ctx.Err(); err != nil {
+			return p, err
 		}
-		o.Width, o.Height = float64(media.Width)/100, float64(media.Height)/100
-	} else {
-		if o.Width == 0 {
-			if cups.MediaDefault(0, selected, info, 0, &media) == 0 {
-				return p, fmt.Errorf("printer has no default media")
+		var media cupsMedia
+		if cups.MediaIndex(0, selected, info, i, flags, &media) == 0 || media.Width <= 0 || media.Height <= 0 {
+			continue
+		}
+		id := cupsMediaName(&media)
+		if id != "" {
+			if _, exists := byID[id]; exists {
+				continue
 			}
-			o.Width, o.Height = float64(media.Width)/100, float64(media.Height)/100
-			defaultID := cupsMediaName(&media)
-			if _, ok := findPaperByID(p.Papers, defaultID); ok {
-				if cups.MediaName(0, selected, info, defaultID, flags, &media) == 0 || media.Width <= 0 || media.Height <= 0 {
-					return p, fmt.Errorf("%w: paper size", ErrPrintUnsupported)
-				}
-				o.PaperID = defaultID
-				o.Width, o.Height = float64(media.Width)/100, float64(media.Height)/100
-			}
+			byID[id] = media
+		}
+		p.Papers = append(p.Papers, PrintPaper{ID: id, Name: pwgPaperDisplayName(id), Width: float64(media.Width) / 100, Height: float64(media.Height) / 100})
+	}
+
+	var media cupsMedia
+	if o.PaperID == "" && o.Width == 0 {
+		// 旧版 libcups 在队列没有本地 media 选项时会直接返回 Letter。
+		ippDefault := nativeString(cups.String(cups.FindDefault(0, selected, info, "media"), 0, 0))
+		o.PaperID = cupsDefaultPaperID(p.Papers, option("media"), option("PageSize"), option("PageRegion"), ippDefault)
+		if o.PaperID == "" && ippDefault == "" {
+			o.PaperID = cupsDefaultPaperID(p.Papers, "A4")
 		}
 		if o.PaperID == "" {
-			if o.Width > 21474836 || o.Height > 21474836 || cups.MediaSize(0, selected, info, int32(math.Round(o.Width*100)), int32(math.Round(o.Height*100)), flags, &media) == 0 || math.Abs(float64(media.Width)/100-o.Width) > 0.1 || math.Abs(float64(media.Height)/100-o.Height) > 0.1 {
-				return p, fmt.Errorf("%w: paper size", ErrPrintUnsupported)
+			if cups.MediaDefault(0, selected, info, flags, &media) == 0 || media.Width <= 0 || media.Height <= 0 {
+				return p, fmt.Errorf("printer has no default media")
 			}
-			if matchedID := cupsMediaName(&media); matchedID != "" {
-				if _, ok := findPaperByID(p.Papers, matchedID); ok {
-					o.PaperID = matchedID
+			if id := cupsMediaName(&media); id != "" {
+				if _, ok := byID[id]; ok {
+					o.PaperID = id
 				}
 			}
 		}
 	}
+	if o.PaperID != "" {
+		indexed, ok := byID[o.PaperID]
+		if !ok {
+			return p, fmt.Errorf("%w: paper id %s", ErrPrintUnsupported, o.PaperID)
+		}
+		if cups.MediaName(0, selected, info, o.PaperID, flags|mediaExact, &media) == 0 || media.Width != indexed.Width || media.Height != indexed.Height {
+			media = indexed
+		}
+	} else if o.Width > 0 {
+		if o.Width > 21474836 || o.Height > 21474836 || cups.MediaSize(0, selected, info, int32(math.Round(o.Width*100)), int32(math.Round(o.Height*100)), flags|mediaExact, &media) == 0 || math.Abs(float64(media.Width)/100-o.Width) > 0.1 || math.Abs(float64(media.Height)/100-o.Height) > 0.1 {
+			return p, fmt.Errorf("%w: paper size", ErrPrintUnsupported)
+		}
+		if id := cupsMediaName(&media); id != "" {
+			if _, ok := byID[id]; ok {
+				o.PaperID = id
+			}
+		}
+	}
+	o.Width, o.Height = float64(media.Width)/100, float64(media.Height)/100
 	if o.Orientation == "" {
 		o.Orientation = PrintOrientationPortrait
 		orientation := option("orientation-requested")
@@ -317,7 +358,9 @@ func queryCUPSPrinter(ctx context.Context, o PrintOptions, cups cupsAPI) (Printe
 	o.Printer = p.Printer.Name
 	p.Options = o
 	p.Width, p.Height = o.Width, o.Height
-	left, top, right, bottom := float64(media.Left)/100, float64(media.Top)/100, float64(media.Right)/100, float64(media.Bottom)/100
+	// 无边距打印或 PPD 取整可能让驱动报告的可打印区域略大于纸面。
+	left, top := float64(max(0, media.Left))/100, float64(max(0, media.Top))/100
+	right, bottom := float64(max(0, media.Right))/100, float64(max(0, media.Bottom))/100
 	if o.Orientation == PrintOrientationLandscape {
 		p.Width, p.Height = p.Height, p.Width
 		left, top, right, bottom = top, right, bottom, left
